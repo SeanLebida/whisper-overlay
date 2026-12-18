@@ -62,6 +62,53 @@ pub(crate) fn status_message_on_live_text(
     !refined_hud_active && !typing_pending
 }
 
+/// Fixed caption column count for the dictation HUD (paired with `max_width_chars` on `live_text`).
+pub(crate) fn hud_caption_width_chars() -> i32 {
+    52
+}
+
+pub(crate) fn hud_session_max_height_reset() -> i32 {
+    0
+}
+
+/// Session height never shrinks until `Connected` or `HideWindow` clears the max.
+pub(crate) fn hud_session_max_height_bump(current_max: i32, natural_height: i32) -> i32 {
+    if natural_height > current_max {
+        natural_height
+    } else {
+        current_max
+    }
+}
+
+fn measure_main_box_natural_height(main_box: &gtk::Box) -> i32 {
+    let (_, natural, _, _) = main_box.measure(gtk::Orientation::Vertical, -1);
+    natural
+}
+
+fn reset_hud_layout_height(window: &ApplicationWindow, session_max_height: &mut i32) {
+    *session_max_height = hud_session_max_height_reset();
+    window.set_height_request(-1);
+}
+
+fn bump_hud_layout_height_if_grown(
+    window: &ApplicationWindow,
+    main_box: &gtk::Box,
+    live_text: &Label,
+    session_max_height: &mut i32,
+) {
+    if !window.is_visible() {
+        return;
+    }
+    live_text.queue_resize();
+    main_box.queue_resize();
+    let natural = measure_main_box_natural_height(main_box);
+    let next = hud_session_max_height_bump(*session_max_height, natural);
+    if next > *session_max_height {
+        *session_max_height = next;
+        window.set_height_request(next);
+    }
+}
+
 const LISTENING_CUE_MARKUP: &str =
     "<span foreground=\"#6b7280\" size=\"smaller\"> listening</span>";
 const REFINING_CUE_MARKUP: &str =
@@ -623,6 +670,7 @@ fn build_ui(app: &Application, opts: Command) {
         .can_target(false)
         .can_focus(false)
         .focus_on_click(false)
+        .hexpand(false)
         .build();
     main_box.add_css_class("main-box");
 
@@ -631,11 +679,13 @@ fn build_ui(app: &Application, opts: Command) {
         .wrap_mode(gdk::pango::WrapMode::WordChar)
         .justify(gtk::Justification::Left)
         .halign(gtk::Align::Start)
+        .hexpand(false)
         .can_target(false)
         .can_focus(false)
         .focus_on_click(false)
         .visible(false)
-        .max_width_chars(52)
+        .width_chars(hud_caption_width_chars())
+        .max_width_chars(hud_caption_width_chars())
         .build();
     live_text.add_css_class("live-text");
     // Do not add a per-frame tick that calls queue_draw(). While the HUD is
@@ -709,7 +759,7 @@ fn build_ui(app: &Application, opts: Command) {
     spawn_virtual_keyboard(virtual_keyboard_receiver, ui_sender.clone()).expect("Failed to spawn virutal keyboard");
 
     // Ui updater
-    glib::spawn_future_local(async move {
+    glib::spawn_future_local(glib::clone!(@strong window, @strong main_box, @strong live_text => async move {
         // Local patch: history used to expire after 6s, so a long dictation
         // scrolled away what had already been said. Keep every line of the
         // session instead and clear it when the next session connects.
@@ -731,6 +781,7 @@ fn build_ui(app: &Application, opts: Command) {
         // the live transcript; the refined text shown after a session is never
         // truncated.
         const HISTORY_CHARS: usize = 750;
+        let mut session_max_height: i32 = hud_session_max_height_reset();
 
         // Word colours are picked from a low-to-high confidence ramp. The stops
         // come from ~/.config/whisper-overlay/gradient.txt when it exists, so
@@ -815,6 +866,12 @@ fn build_ui(app: &Application, opts: Command) {
                                     // "connected" / lock line once words arrive.
                                     status_label.set_markup("");
                                     status_label.set_visible(false);
+                                    bump_hud_layout_height_if_grown(
+                                        &window,
+                                        &main_box,
+                                        &live_text,
+                                        &mut session_max_height,
+                                    );
                                 }
                             }
 
@@ -840,6 +897,12 @@ fn build_ui(app: &Application, opts: Command) {
                                             let preview = hud_markup_for_result_preview(&line_markup);
                                             live_text.set_markup(&preview);
                                             live_text.set_visible(true);
+                                            bump_hud_layout_height_if_grown(
+                                                &window,
+                                                &main_box,
+                                                &live_text,
+                                                &mut session_max_height,
+                                            );
                                         }
                                         if virtual_keyboard_sender
                                             .send((session_id, utterance_id, to_type))
@@ -885,6 +948,7 @@ fn build_ui(app: &Application, opts: Command) {
                     live_text.set_visible(false);
                     status_label.set_markup("");
                     status_label.set_visible(false);
+                    reset_hud_layout_height(&window, &mut session_max_height);
                 }
                 UiAction::ShowWindow => {
                     session_id = session_id.wrapping_add(1);
@@ -908,6 +972,7 @@ fn build_ui(app: &Application, opts: Command) {
                         live_text.set_visible(false);
                         status_label.set_markup("");
                         status_label.set_visible(false);
+                        reset_hud_layout_height(&window, &mut session_max_height);
                     } else if let Some(reason) = reason {
                         status_label.set_markup(&format!(
                             "<span color='gray'>{}</span>",
@@ -933,6 +998,7 @@ fn build_ui(app: &Application, opts: Command) {
                     typing_session_id = None;
                     live_text.set_markup("");
                     live_text.set_visible(false);
+                    reset_hud_layout_height(&window, &mut session_max_height);
                 }
                 UiAction::StatusMessage(id, msg) => {
                     if !status_message_current(id, session_id) {
@@ -945,6 +1011,12 @@ fn build_ui(app: &Application, opts: Command) {
                         live_text.set_visible(true);
                         status_label.set_markup("");
                         status_label.set_visible(false);
+                        bump_hud_layout_height_if_grown(
+                            &window,
+                            &main_box,
+                            &live_text,
+                            &mut session_max_height,
+                        );
                     } else {
                         status_label.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
                         status_label.set_visible(true);
@@ -974,6 +1046,12 @@ fn build_ui(app: &Application, opts: Command) {
                     let _ = asr_plain;
                     if !corrected.trim().is_empty() {
                         live_text.set_visible(true);
+                        bump_hud_layout_height_if_grown(
+                            &window,
+                            &main_box,
+                            &live_text,
+                            &mut session_max_height,
+                        );
                     }
 
                     status_label.set_markup("");
@@ -981,7 +1059,7 @@ fn build_ui(app: &Application, opts: Command) {
                 }
             }
         }
-    });
+    }));
 }
 
 #[derive(Debug, Clone)]
@@ -1182,12 +1260,32 @@ mod tests {
     use crate::keyboard::{dictation_corrected_plain, dictation_payload_for_test, polish_after_refine};
 
     use super::{
-        extract_colored_words, format_refined_markup, hud_markup_for_corrected,
-        hud_markup_for_listening, hud_markup_for_refining_preview, hud_markup_for_result_preview,
-        hud_plain_from_markup,
-        refined_hud_session_accepted, should_apply_live_model_result_to_hud,
-        status_message_current, status_message_on_live_text, string_difference_ratio, ColoredWord,
+        extract_colored_words, format_refined_markup, hud_caption_width_chars,
+        hud_markup_for_corrected, hud_markup_for_listening, hud_markup_for_refining_preview,
+        hud_markup_for_result_preview, hud_plain_from_markup, hud_session_max_height_bump,
+        hud_session_max_height_reset, refined_hud_session_accepted,
+        should_apply_live_model_result_to_hud, status_message_current, status_message_on_live_text,
+        string_difference_ratio, ColoredWord,
     };
+
+    #[test]
+    fn hud_layout_caption_width_is_fifty_two_chars() {
+        assert_eq!(hud_caption_width_chars(), 52);
+    }
+
+    #[test]
+    fn hud_session_max_height_resets_and_never_shrinks_mid_session() {
+        let mut max = hud_session_max_height_reset();
+        assert_eq!(max, 0);
+        max = hud_session_max_height_bump(max, 120);
+        assert_eq!(max, 120);
+        max = hud_session_max_height_bump(max, 80);
+        assert_eq!(max, 120);
+        max = hud_session_max_height_bump(max, 200);
+        assert_eq!(max, 200);
+        max = hud_session_max_height_reset();
+        assert_eq!(max, 0);
+    }
 
     #[test]
     fn refined_hud_accepts_typing_session_after_reconnect_bump() {
