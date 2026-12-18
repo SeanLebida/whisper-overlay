@@ -3037,7 +3037,7 @@ mod tests {
     fn judge_system_text_is_the_bonsai_prompt() {
         assert_eq!(
             JUDGE_SYSTEM,
-            r#"You compare a dictated line with the line the speaker sent. Return JSON only: {"pairs":[{"original":"","preferred":"","type":"spelling"}],"grammar":[{"message":""}]}. type is spelling, grammar, or capitalization. pairs are mishearings, not rewrites. grammar lists problems in the sent line. Do not rewrite the line."#
+            r#"You compare a dictated line with the line the speaker sent. Return JSON only: {"pairs":[{"original":"","preferred":"","type":"spelling"}],"grammar":[{"message":""}]}. type is spelling, grammar, or capitalization. pairs are mishearings, not rewrites. grammar lists problems in the sent line. Do not rewrite the line. If a clear agreement or contraction error remains, name it; still do not rewrite."#
         );
     }
 }
