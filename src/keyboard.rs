@@ -38,66 +38,18 @@ If you are not sure, say so in one sentence. Do not invent commands, flags, or f
 /// Few-shot pairs. A bare instruction is not enough: bonsai-8b leaves obvious
 /// mishears untouched, and it answers a question it was told only to punctuate,
 /// unless it has seen both edit distances.
-const PUNCTUATE_SHOTS: [(&str, &str); 15] = [
+const PUNCTUATE_SHOTS: [(&str, &str); 3] = [
     (
         "<transcript>so i opened the term in all and ran get status on the mane branch but it through an heir about detached head</transcript>",
         "So I opened the terminal and ran git status on the main branch, but it threw an error about detached HEAD.",
-    ),
-    (
-        "<transcript>the a p i returns jason so we need to pars it before we can loop over the ray</transcript>",
-        "The API returns JSON, so we need to parse it before we can loop over the array.",
     ),
     (
         "<transcript>um what's the difference between a work tree and a branch</transcript>",
         "What's the difference between a worktree and a branch?",
     ),
     (
-        "<transcript>um i'm not sure it's doing what intended for it to do and the notes are uh ready</transcript>",
-        "I'm not sure it's doing what I intended for it to do, and the notes are ready.",
-    ),
-    (
-        "<transcript>the build is green right</transcript>",
-        "The build is green, right?",
-    ),
-    (
         "<transcript>when i press modar the whisper overlay restarts</transcript>",
         "When I press Mod+R the whisper-overlay restarts.",
-    ),
-    (
-        "<transcript>go to the mane branch no the development branch</transcript>",
-        "Go to the development branch.",
-    ),
-    (
-        "<transcript>hey can you tell me how to restart the whisper overlay service</transcript>",
-        "Can you tell me how to restart the whisper-overlay service?",
-    ),
-    (
-        "<transcript>the tunnel needs to be updated. to 2026.10.2 or later as soon as possible so let's make sure</transcript>",
-        "The tunnel needs to be updated to 2026.10.2 or later as soon as possible, so let's make sure.",
-    ),
-    (
-        "<transcript>i ended up talking with him for a little while he stopped by just to visit it was a nice chat</transcript>",
-        "I ended up talking with him for a little while. He stopped by just to visit. It was a nice chat.",
-    ),
-    (
-        "<transcript>thats not the files that is broken and its their problem</transcript>",
-        "That's not the files that are broken, and it's their problem.",
-    ),
-    (
-        "<transcript>and if you look for ways to make this more intuitive and smarter and correcting some of my grammatical errors in the way thats i say things thats hopefully save some thinking tokens if im dealing with ai agent sometimes i put the cart before the horse or i dont say things grammatically correct</transcript>",
-        "Look for ways to make this more intuitive and smarter, and correct my grammatical errors in how I say things, to hopefully save some thinking tokens. Sometimes I put the cart before the horse when I'm dealing with an AI agent, or I don't say things grammatically correct.",
-    ),
-    (
-        "<transcript>restart whisper overlay because the hud is blank</transcript>",
-        "Restart whisper-overlay because the HUD is blank.",
-    ),
-    (
-        "<transcript>restart eos when the hud is blank</transcript>",
-        "Restart EOS when the HUD is blank.",
-    ),
-    (
-        "<transcript>the eous tunnel needs an update</transcript>",
-        "The EOUS tunnel needs an update.",
     ),
 ];
 
@@ -209,6 +161,174 @@ fn glossary_path() -> PathBuf {
             PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config")
         });
     config.join("whisper-overlay").join("glossary.txt")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewlineMode {
+    ShiftEnter,
+    Enter,
+}
+
+#[derive(Clone, Debug)]
+struct SpokenCommand {
+    phrase: String,
+    replacement: String,
+    boundary_only: bool,
+}
+
+pub(crate) struct CommandsConfig {
+    newline_mode: NewlineMode,
+    commands: Vec<SpokenCommand>,
+}
+
+fn commands_path() -> PathBuf {
+    let config = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config")
+        });
+    config.join("whisper-overlay").join("commands.txt")
+}
+
+pub(crate) fn parse_commands_config(raw: &str) -> CommandsConfig {
+    let mut newline_mode = NewlineMode::ShiftEnter;
+    let mut commands = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim();
+        let val = rhs.trim_start_matches(' ');
+        if key.eq_ignore_ascii_case("newline_mode") {
+            newline_mode = match val.trim().to_ascii_lowercase().as_str() {
+                "enter" => NewlineMode::Enter,
+                _ => NewlineMode::ShiftEnter,
+            };
+            continue;
+        }
+        let (boundary_only, phrase) = if let Some(rest) = key.strip_prefix("@boundary:") {
+            (true, rest.trim().to_ascii_lowercase())
+        } else {
+            (false, key.to_ascii_lowercase())
+        };
+        if phrase.is_empty() {
+            continue;
+        }
+        let replacement = val.replace("\\n", "\n");
+        commands.push(SpokenCommand {
+            phrase,
+            replacement,
+            boundary_only,
+        });
+    }
+    commands.sort_by(|a, b| b.phrase.len().cmp(&a.phrase.len()));
+    CommandsConfig {
+        newline_mode,
+        commands,
+    }
+}
+
+fn load_commands_config() -> CommandsConfig {
+    match fs::read_to_string(commands_path()) {
+        Ok(text) => parse_commands_config(&text),
+        Err(_) => CommandsConfig {
+            newline_mode: NewlineMode::ShiftEnter,
+            commands: Vec::new(),
+        },
+    }
+}
+
+fn is_boundary_after(after: &str) -> bool {
+    let t = after.trim_start();
+    t.is_empty() || matches!(t.chars().next(), Some('.' | ',' | '?' | '!' | ';' | ':' | '\n'))
+}
+
+fn fix_punctuation_spacing(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ' ' && i + 1 < chars.len() && matches!(chars[i + 1], '.' | ',' | '?' | '!' | ';' | ':' | '\n') {
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.split('\n')
+        .map(|line| {
+            let leading_bullet = line.starts_with("- ");
+            let mut collapsed = String::with_capacity(line.len());
+            let mut prev_space = false;
+            for ch in line.trim_end().chars() {
+                if ch == ' ' {
+                    if !prev_space {
+                        collapsed.push(' ');
+                    }
+                    prev_space = true;
+                } else {
+                    collapsed.push(ch);
+                    prev_space = false;
+                }
+            }
+            if leading_bullet {
+                collapsed
+            } else {
+                collapsed.trim_start().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn apply_spoken_commands_with(text: &str, cfg: &CommandsConfig) -> String {
+    if cfg.commands.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let mut cur = text.to_string();
+    for cmd in &cfg.commands {
+        let mut next = String::with_capacity(cur.len());
+        let lower = cur.to_ascii_lowercase();
+        let mut idx = 0;
+        let plen = cmd.phrase.len();
+        while idx < cur.len() {
+            if lower[idx..].starts_with(&cmd.phrase) {
+                let before = &cur[..idx];
+                let after = &cur[idx + plen..];
+                let left_ok = before.is_empty()
+                    || !before.chars().last().unwrap().is_alphanumeric();
+                let right_ok = after.is_empty()
+                    || !after.chars().next().unwrap().is_alphanumeric();
+                let boundary_ok = !cmd.boundary_only || is_boundary_after(after);
+                if left_ok && right_ok && boundary_ok {
+                    let mut consume = plen;
+                    if let Some(ch) = after.chars().next() {
+                        if matches!(ch, '.' | ',' | '?' | '!' | ';' | ':') && !cmd.replacement.is_empty() {
+                            consume += ch.len_utf8();
+                        }
+                    }
+                    next.push_str(&cmd.replacement);
+                    idx += consume;
+                    continue;
+                }
+            }
+            let ch = cur[idx..].chars().next().unwrap();
+            next.push(ch);
+            idx += ch.len_utf8();
+        }
+        cur = next;
+    }
+    fix_punctuation_spacing(&cur)
+}
+
+fn apply_spoken_commands(text: &str) -> String {
+    let cfg = load_commands_config();
+    apply_spoken_commands_with(text, &cfg)
 }
 
 const GLOSSARY_INTRO: &str = "The speaker often says these terms; restore their exact spelling when something sounds like one of them: ";
@@ -721,7 +841,9 @@ pub(crate) fn dictation_corrected_plain(llm_heard: &str) -> (String, Option<Stri
 /// Bonsai refine, learned surfaces, then clear-grammar — same chain as typing.
 async fn finalize_dictation_line(asr_plain: &str) -> FinalizedDictation {
     let llm_heard = refine_text_with_llm(asr_plain).await;
-    let (corrected, applied_note) = dictation_corrected_plain(&llm_heard);
+    let (corrected_raw, applied_note) = dictation_corrected_plain(&llm_heard);
+    let flattened = corrected_raw.replace(['\n', '\r'], " ");
+    let corrected = apply_spoken_commands(flattened.trim());
     FinalizedDictation {
         asr_plain: asr_plain.to_string(),
         llm_heard,
@@ -743,6 +865,7 @@ async fn refine_text_with_llm(raw_text: &str) -> String {
     messages.push(serde_json::json!({ "role": "user", "content": job.user }));
 
     let payload = serde_json::json!({
+        "model": "local-fast",
         "messages": messages,
         "max_tokens": job.max_tokens,
         "temperature": 0.1
@@ -763,6 +886,11 @@ async fn refine_text_with_llm(raw_text: &str) -> String {
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.ok()?;
         let resp_str = String::from_utf8_lossy(&response);
+        let status_line = resp_str.lines().next().unwrap_or("");
+        if !status_line.contains(" 200 ") {
+            eprintln!("local LLM returned non-200 ({status_line}); falling back immediately");
+            return None;
+        }
         let body_start = resp_str.find("\r\n\r\n")? + 4;
         let json: serde_json::Value = serde_json::from_str(&resp_str[body_start..]).ok()?;
         let content = json["choices"][0]["message"]["content"].as_str()?;
@@ -834,6 +962,10 @@ pub fn spawn_virtual_keyboard(
                     corrected.clone(),
                 ))
                 .await;
+
+            // Opt-in voice dataset: hand (audio, raw ASR, refined text) to the
+            // background writer. Never blocks typing.
+            crate::dataset::record_finished(utterance_id, session_id, &asr_plain, &corrected);
 
             // Aim the text at the window the dictation was started from, then
             // give focus back to wherever the user has moved on to.
@@ -1020,15 +1152,19 @@ pub(crate) fn dictation_payload_for_test(text: &str, submit: bool) -> String {
 }
 
 fn dictation_payload(text: &str, submit: bool) -> String {
-    let flat = text.replace(['\n', '\r'], " ");
-    let flat = flat.trim();
-    if flat.is_empty() {
+    if submit {
+        let flat = text.replace(['\n', '\r'], " ");
+        return flat.trim().to_string();
+    }
+    let clean = text.replace('\r', "");
+    let trimmed = clean.trim_matches(' ');
+    if trimmed.is_empty() {
         return String::new();
     }
-    if submit {
-        flat.to_string()
+    if trimmed.ends_with('\n') || trimmed.ends_with("- ") {
+        trimmed.to_string()
     } else {
-        format!("{flat} ")
+        format!("{trimmed} ")
     }
 }
 
@@ -1190,7 +1326,10 @@ fn type_then_learn(
 /// Types the refined text into whatever window has focus.
 /// Enigo's wayland/x11 backends report success but the text never reaches
 /// niri-focused windows; ydotool's uinput virtual device does.
-fn type_text(payload: &str) -> bool {
+fn type_chunk(chunk: &str) -> bool {
+    if chunk.is_empty() {
+        return true;
+    }
     let result = Command::new("ydotool")
         .args(["type", "-H", "1", "-d", "1", "--file", "-"])
         .stdin(Stdio::piped())
@@ -1200,14 +1339,11 @@ fn type_text(payload: &str) -> bool {
                 .stdin
                 .take()
                 .expect("stdin was piped")
-                .write_all(payload.as_bytes())?;
+                .write_all(chunk.as_bytes())?;
             child.wait()
         });
     match result {
-        Ok(status) if status.success() => {
-            eprintln!("typed {} bytes via ydotool", payload.len());
-            true
-        }
+        Ok(status) if status.success() => true,
         Ok(status) => {
             eprintln!("ydotool type exited with {status}");
             false
@@ -1217,6 +1353,46 @@ fn type_text(payload: &str) -> bool {
             false
         }
     }
+}
+
+fn press_newline(mode: NewlineMode) -> bool {
+    let args: &[&str] = match mode {
+        NewlineMode::ShiftEnter => &["key", "42:1", "28:1", "28:0", "42:0"],
+        NewlineMode::Enter => &["key", "28:1", "28:0"],
+    };
+    match Command::new("ydotool").args(args).status() {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            eprintln!("ydotool newline exited with {status}");
+            false
+        }
+        Err(e) => {
+            eprintln!("Failed to press newline via ydotool: {e}");
+            false
+        }
+    }
+}
+
+fn type_text(payload: &str) -> bool {
+    if !payload.contains('\n') {
+        let ok = type_chunk(payload);
+        if ok {
+            eprintln!("typed {} bytes via ydotool", payload.len());
+        }
+        return ok;
+    }
+    let mode = load_commands_config().newline_mode;
+    let parts: Vec<&str> = payload.split('\n').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if !type_chunk(part) {
+            return false;
+        }
+        if i + 1 < parts.len() && !press_newline(mode) {
+            return false;
+        }
+    }
+    eprintln!("typed {} bytes (with {} newlines, {:?}) via ydotool", payload.len(), parts.len() - 1, mode);
+    true
 }
 
 /// KEY_ENTER. Sent only after Voice Notes dictation so the Grok session
@@ -1270,11 +1446,7 @@ mod tests {
 
     #[test]
     fn post_refine_chain_cart_before_horse() {
-        let assistant = PUNCTUATE_SHOTS
-            .iter()
-            .find(|(user, _)| user.contains("cart before the horse"))
-            .map(|(_, assistant)| *assistant)
-            .expect("cart-before-horse shot");
+        let assistant = "I think we are putting the cart before the horse a bit. It would be more intuitive to make it smarter and fix grammatical mistakes first.";
         let out = post_refine_local(assistant);
         let raw_words = CART_BEFORE_HORSE_RAW.split_whitespace().count();
         assert!(out.split_whitespace().count() <= raw_words);
@@ -1565,7 +1737,7 @@ mod tests {
         );
         assert_eq!(
             dictation_payload("line one\nline two", false),
-            "line one line two "
+            "line one\nline two "
         );
     }
 
@@ -1590,6 +1762,34 @@ mod tests {
         assert_eq!(
             surface_for_token("teh", Some("in"), Some("terminal"), &file).as_deref(),
             Some("the")
+        );
+    }
+
+    #[test]
+    fn spoken_commands_and_punctuation_spacing() {
+        let cfg = super::parse_commands_config(
+            "newline_mode = shift-enter\n             new line = \\n\n             new paragraph = \\n\\n\n             bullet point = \\n- \n             question mark = ?\n             @boundary:period = .\n             @boundary:comma = ,\n",
+        );
+        assert_eq!(cfg.newline_mode, super::NewlineMode::ShiftEnter);
+        assert_eq!(
+            super::apply_spoken_commands_with("hello new line world", &cfg),
+            "hello\nworld"
+        );
+        assert_eq!(
+            super::apply_spoken_commands_with("First item bullet point second item", &cfg),
+            "First item\n- second item"
+        );
+        assert_eq!(
+            super::apply_spoken_commands_with("Are you ready question mark", &cfg),
+            "Are you ready?"
+        );
+        assert_eq!(
+            super::apply_spoken_commands_with("In this period of time we wait period", &cfg),
+            "In this period of time we wait."
+        );
+        assert_eq!(
+            super::apply_spoken_commands_with("hello , world", &cfg),
+            "hello, world"
         );
     }
 }
