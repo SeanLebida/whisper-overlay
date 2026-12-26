@@ -12,6 +12,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -259,27 +261,135 @@ fn discard_offered(pending: &mut VecDeque<u64>) {
     }
 }
 
-async fn handle_connection(
-    mut connection_receiver: watch::Receiver<ConnectionState>,
-    ui_sender: mpsc::Sender<UiAction>,
-    connection_opts: ConnectionOpts,
+/// Whether a terminal ASR message should open the refine-and-type path.
+pub(crate) fn session_terminal_should_type(kind: &str, to_type: &str) -> bool {
+    kind == "result" && !to_type.trim().is_empty()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureMode {
+    Off,
+    /// Mic samples while the STT socket connects and waits for the model lock.
+    Preroll,
+    Live,
+}
+
+/// Ring cap for connect/lock pre-roll (~3s mono 16 kHz i16).
+const PREROLL_MAX_BYTES: usize = 16000 * 2 * 3;
+
+pub(crate) struct AudioCaptureShared {
+    mode: CaptureMode,
+    bytes: Vec<u8>,
+    preroll: Vec<u8>,
+    rebuild_requested: bool,
+    stream_build_error: Option<String>,
+    /// `rebuild_seq` for the in-flight or last failed stream build (0 if none).
+    stream_build_error_seq: u64,
+    stream_live: bool,
+    /// Incremented each time the UI requests a stream rebuild.
+    rebuild_seq: u64,
+    /// `rebuild_seq` value for the stream that is currently live (0 if none / stale).
+    stream_live_seq: u64,
+}
+
+fn stream_live_for_rebuild(guard: &AudioCaptureShared, wait_seq: u64) -> bool {
+    guard.stream_live && guard.stream_live_seq >= wait_seq
+}
+
+fn stream_build_error_for_rebuild(guard: &AudioCaptureShared, wait_seq: u64) -> Option<String> {
+    match &guard.stream_build_error {
+        Some(err) if guard.stream_build_error_seq >= wait_seq => Some(err.clone()),
+        _ => None,
+    }
+}
+
+pub(crate) fn wait_for_input_stream(
+    shared: &Arc<Mutex<AudioCaptureShared>>,
+    wait_seq: u64,
+) -> Option<String> {
+    for _ in 0..40 {
+        let guard = shared.lock().expect("audio shared lock");
+        if stream_live_for_rebuild(&guard, wait_seq) {
+            return None;
+        }
+        if let Some(err) = stream_build_error_for_rebuild(&guard, wait_seq) {
+            return Some(err);
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let guard = shared.lock().expect("audio shared lock");
+    let result = stream_build_error_for_rebuild(&guard, wait_seq).or_else(|| {
+            if stream_live_for_rebuild(&guard, wait_seq) {
+                None
+            } else {
+                Some("Microphone stream did not start".to_string())
+            }
+        });
+    drop(guard);
+    result
+}
+
+fn abort_preroll_capture(shared: &Arc<Mutex<AudioCaptureShared>>) {
+    let mut guard = shared.lock().expect("audio shared lock");
+    guard.mode = CaptureMode::Off;
+    guard.preroll.clear();
+}
+
+enum AudioThreadCommand {
+    Shutdown,
+    Rebuild,
+    SetMode(CaptureMode),
+}
+
+fn push_preroll(preroll: &mut Vec<u8>, data: &[u8]) {
+    preroll.extend_from_slice(data);
+    if preroll.len() > PREROLL_MAX_BYTES {
+        let drop = preroll.len() - PREROLL_MAX_BYTES;
+        preroll.drain(0..drop);
+    }
+}
+
+fn run_audio_capture_thread(
+    cmd_rx: std_mpsc::Receiver<AudioThreadCommand>,
+    shared: Arc<Mutex<AudioCaptureShared>>,
+    audio_notify: watch::Sender<()>,
 ) {
-    ui_sender.send(UiAction::Disconnected(None)).await.unwrap();
+    loop {
+        let building_for = {
+            let mut guard = shared.lock().expect("audio shared lock");
+            guard.stream_build_error = None;
+            guard.stream_build_error_seq = 0;
+            guard.stream_live = false;
+            guard.rebuild_seq
+        };
 
-    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let bytes_2 = bytes.clone();
-    let (audio_tx, mut audio_rx) = watch::channel(());
-    let (audio_shutdown_tx, audio_shutdown_rx) = std::sync::mpsc::channel();
-    let audio_active = Arc::new(Mutex::new(false));
-    let audio_active_2 = audio_active.clone();
+        let shared_cb = shared.clone();
+        let shared_err = shared.clone();
+        let audio_notify_cb = audio_notify.clone();
+        let rebuild_flag = Arc::new(AtomicBool::new(false));
+        let rebuild_flag_err = rebuild_flag.clone();
 
-    let audio_thread = std::thread::spawn(move || {
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .expect("No input device available");
+        let device = match host.default_input_device() {
+            Some(d) => d,
+            None => {
+                {
+                    let mut g = shared.lock().expect("audio shared lock");
+                    g.stream_build_error = Some("No input device available".to_string());
+                    g.stream_build_error_seq = building_for;
+                }
+                match cmd_rx.recv() {
+                    Ok(AudioThreadCommand::Shutdown) => return,
+                    Ok(AudioThreadCommand::Rebuild) | Ok(AudioThreadCommand::SetMode(_)) => {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            }
+        };
 
-        println!("Input device: {}", device.name().unwrap());
+        println!("Input device: {}", device.name().unwrap_or_default());
 
         let config = cpal::StreamConfig {
             channels: 1,
@@ -287,31 +397,140 @@ async fn handle_connection(
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let err_fn = move |err| {
-            eprintln!("an error occurred on the audio stream: {}", err);
+        let stream = match device.build_input_stream(
+            &config,
+            move |data: &[i16], _: &_| {
+                let mut guard = shared_cb.lock().expect("audio shared lock");
+                match guard.mode {
+                    CaptureMode::Off => {}
+                    CaptureMode::Preroll => push_preroll(&mut guard.preroll, bytemuck::cast_slice(data)),
+                    CaptureMode::Live => {
+                        guard
+                            .bytes
+                            .extend_from_slice(bytemuck::cast_slice(data));
+                        drop(guard);
+                        let _ = audio_notify_cb.send(());
+                    }
+                }
+            },
+            move |err| {
+                eprintln!("an error occurred on the audio stream: {}", err);
+                rebuild_flag_err.store(true, Ordering::SeqCst);
+                let mut guard = shared_err.lock().expect("audio shared lock");
+                guard.rebuild_requested = true;
+                guard.stream_live = false;
+            },
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Failed to build audio input stream: {}", e);
+                {
+                    let mut g = shared.lock().expect("audio shared lock");
+                    g.stream_build_error = Some(e.to_string());
+                    g.stream_build_error_seq = building_for;
+                }
+                match cmd_rx.recv() {
+                    Ok(AudioThreadCommand::Shutdown) => return,
+                    Ok(AudioThreadCommand::Rebuild) | Ok(AudioThreadCommand::SetMode(_)) => {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            }
         };
 
-        let stream = device
-            .build_input_stream(
-                &config,
-                move |data: &[i16], _: &_| {
-                    if !*audio_active_2.lock().expect("Could not lock audio stop") {
-                        // BUG: https://github.com/RustAudio/cpal/issues/771
-                        return;
-                    }
-                    bytes_2
-                        .lock()
-                        .expect("Could not lock mutex to write audio data")
-                        .extend_from_slice(bytemuck::cast_slice(data));
-                    let _ = audio_tx.send(());
-                },
-                err_fn,
-                None,
-            )
-            .expect("Failed to build audio input stream");
+        if let Err(e) = stream.play() {
+            eprintln!("Failed to start audio stream: {}", e);
+            {
+                let mut g = shared.lock().expect("audio shared lock");
+                g.stream_build_error = Some(e.to_string());
+                g.stream_build_error_seq = building_for;
+            }
+            match cmd_rx.recv() {
+                Ok(AudioThreadCommand::Shutdown) => return,
+                Ok(AudioThreadCommand::Rebuild) | Ok(AudioThreadCommand::SetMode(_)) => continue,
+                Err(_) => return,
+            }
+        }
+        {
+            let mut guard = shared.lock().expect("audio shared lock");
+            guard.stream_live_seq = building_for;
+            guard.stream_live = true;
+        }
 
-        stream.play().expect("Failed to start audio stream");
-        let _ = audio_shutdown_rx.recv();
+        loop {
+            match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(AudioThreadCommand::Shutdown) => {
+                    drop(stream);
+                    return;
+                }
+                Ok(AudioThreadCommand::Rebuild) => {
+                    break;
+                }
+                Ok(AudioThreadCommand::SetMode(mode)) => {
+                    shared.lock().expect("audio shared lock").mode = mode;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if rebuild_flag.swap(false, Ordering::SeqCst)
+                        || shared.lock().expect("audio shared lock").rebuild_requested
+                    {
+                        shared.lock().expect("audio shared lock").rebuild_requested = false;
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    drop(stream);
+                    return;
+                }
+            }
+        }
+        drop(stream);
+    }
+}
+
+fn drain_preroll_into_live(
+    shared: &Arc<Mutex<AudioCaptureShared>>,
+    audio_notify: &watch::Sender<()>,
+) {
+    let mut guard = shared.lock().expect("audio shared lock");
+    let had_preroll = !guard.preroll.is_empty();
+    if had_preroll {
+        let pre = std::mem::take(&mut guard.preroll);
+        guard.bytes.extend_from_slice(&pre);
+    }
+    guard.mode = CaptureMode::Live;
+    drop(guard);
+    if had_preroll {
+        let _ = audio_notify.send(());
+    }
+}
+
+async fn handle_connection(
+    mut connection_receiver: watch::Receiver<ConnectionState>,
+    ui_sender: mpsc::Sender<UiAction>,
+    connection_opts: ConnectionOpts,
+) {
+    ui_sender.send(UiAction::Disconnected(None)).await.unwrap();
+
+    let audio_shared = Arc::new(Mutex::new(AudioCaptureShared {
+        mode: CaptureMode::Off,
+        bytes: Vec::new(),
+        preroll: Vec::new(),
+        rebuild_requested: false,
+        stream_build_error: None,
+        stream_build_error_seq: 0,
+        stream_live: false,
+        rebuild_seq: 0,
+        stream_live_seq: 0,
+    }));
+    let (audio_tx, mut audio_rx) = watch::channel(());
+    let (audio_cmd_tx, audio_cmd_rx) = std_mpsc::channel();
+
+    let audio_thread = std::thread::spawn({
+        let audio_shared = audio_shared.clone();
+        let audio_tx = audio_tx.clone();
+        move || run_audio_capture_thread(audio_cmd_rx, audio_shared, audio_tx)
     });
 
     loop {
@@ -333,11 +552,35 @@ async fn handle_connection(
             }
 
             ui_sender.send(UiAction::Connecting).await.unwrap();
+            let wait_seq = {
+                let mut guard = audio_shared.lock().expect("audio shared lock");
+                guard.mode = CaptureMode::Preroll;
+                guard.bytes.clear();
+                guard.stream_build_error = None;
+                guard.stream_build_error_seq = 0;
+                guard.rebuild_seq = guard.rebuild_seq.saturating_add(1);
+                guard.stream_live = false;
+                guard.rebuild_seq
+            };
+            let _ = audio_cmd_tx.send(AudioThreadCommand::Rebuild);
+            if let Some(err) = wait_for_input_stream(&audio_shared, wait_seq) {
+                eprintln!("microphone unavailable: {}", err);
+                abort_preroll_capture(&audio_shared);
+                ui_sender
+                    .send(UiAction::Disconnected(Some(format!(
+                        "Microphone unavailable: {err}"
+                    ))))
+                    .await
+                    .unwrap();
+                continue;
+            }
+
             let (mut socket_read, mut socket_write) = match connect_whisper(&connection_opts).await
             {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("Failed to connect to {}: {}", connection_opts.address, e);
+                    abort_preroll_capture(&audio_shared);
                     ui_sender
                         .send(UiAction::Disconnected(Some(e.to_string())))
                         .await
@@ -350,12 +593,14 @@ async fn handle_connection(
                 Ok(message) => {
                     if message.get("status") != Some(&json!("waiting for lock")) {
                         eprintln!("error: received unexpected message: {}", message);
+                        abort_preroll_capture(&audio_shared);
                         set_disconnect_status(&ui_sender, &message).await;
                         continue;
                     }
                 }
                 Err(e) => {
                     eprintln!("could not receive message from socket: {}", e);
+                    abort_preroll_capture(&audio_shared);
                     ui_sender
                         .send(UiAction::Disconnected(Some(e.to_string())))
                         .await
@@ -370,12 +615,14 @@ async fn handle_connection(
                 Ok(message) => {
                     if message.get("status") != Some(&json!("lock acquired")) {
                         eprintln!("error: received unexpected message: {}", message);
+                        abort_preroll_capture(&audio_shared);
                         set_disconnect_status(&ui_sender, &message).await;
                         continue;
                     }
                 }
                 Err(e) => {
                     eprintln!("could not receive message from socket: {}", e);
+                    abort_preroll_capture(&audio_shared);
                     ui_sender
                         .send(UiAction::Disconnected(Some(e.to_string())))
                         .await
@@ -387,8 +634,7 @@ async fn handle_connection(
             ui_sender.send(UiAction::Connected).await.unwrap();
 
             let (shutdown_tx, mut shutdown_rx) = watch::channel(());
-            // Start audio thread
-            *audio_active.lock().expect("Could not lock audio stop") = true;
+            drain_preroll_into_live(&audio_shared, &audio_tx);
 
             let mut utterance = Vec::<u8>::new();
             let mut capture_audio = true;
@@ -472,7 +718,12 @@ async fn handle_connection(
                     }
                     _ = audio_rx.changed() => {
                         audio_rx.mark_unchanged(); // Mark state seen
-                        let data = std::mem::take(&mut *bytes.lock().expect("Could not lock mutex to read audio data"));
+                        let data = std::mem::take(
+                            &mut audio_shared
+                                .lock()
+                                .expect("audio shared lock")
+                                .bytes,
+                        );
                         if capture_audio {
                             crate::lesson::snapshot_pcm(&data, &mut utterance);
                         }
@@ -491,14 +742,13 @@ async fn handle_connection(
                         // Wait until we should disconnect
                         if *connection_receiver.borrow_and_update() == ConnectionState::Disconnected {
                             println!("Done, notifying server to finish...");
-                            // Pause audio thread
-                            *audio_active.lock().expect("Could not lock audio stop") = false;
+                            audio_shared.lock().expect("audio shared lock").mode =
+                                CaptureMode::Off;
                             if capture_audio {
                                 let residual = {
-                                    let mut pending = bytes
-                                        .lock()
-                                        .expect("Could not lock mutex to copy audio data");
-                                    crate::lesson::take_residual(&mut pending, &mut utterance)
+                                    let mut guard =
+                                        audio_shared.lock().expect("audio shared lock");
+                                    crate::lesson::take_residual(&mut guard.bytes, &mut utterance)
                                 };
                                 capture_audio = false;
                                 let offered_id = crate::lesson::offer_flushed_audio(std::mem::take(
@@ -541,8 +791,7 @@ async fn handle_connection(
                                 timer.abort();
                                 shutdown_timer = None;
                             }
-                            // Restart audio thread
-                            *audio_active.lock().expect("Could not lock audio stop") = true;
+                            drain_preroll_into_live(&audio_shared, &audio_tx);
                             capture_audio = true;
                             println!("Staying connected due to user request...");
                         }
@@ -567,8 +816,7 @@ async fn handle_connection(
         println!("Waiting for next connection request");
     }
 
-    // Stop and join audio thread
-    let _ = audio_shutdown_tx.send(());
+    let _ = audio_cmd_tx.send(AudioThreadCommand::Shutdown);
     audio_thread.join().expect("Could not join audio_thread");
 }
 
@@ -889,7 +1137,7 @@ fn build_ui(app: &Application, opts: Command) {
                                     if line_history.is_empty() && !line_plain.trim().is_empty() {
                                         line_history.push((line_plain.clone(), line_markup.clone()));
                                     }
-                                    if !to_type.trim().is_empty() {
+                                    if session_terminal_should_type(&res.kind, &to_type) {
                                         typing_pending = true;
                                         typing_session_id = Some(session_id);
                                         let asr_plain = to_type.replace('\n', " ").trim().to_string();
@@ -1258,15 +1506,197 @@ fn string_difference_ratio(a: &str, b: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use crate::keyboard::{dictation_corrected_plain, dictation_payload_for_test, polish_after_refine};
+    use std::time::Duration;
 
     use super::{
         extract_colored_words, format_refined_markup, hud_caption_width_chars,
         hud_markup_for_corrected, hud_markup_for_listening, hud_markup_for_refining_preview,
         hud_markup_for_result_preview, hud_plain_from_markup, hud_session_max_height_bump,
-        hud_session_max_height_reset, refined_hud_session_accepted,
-        should_apply_live_model_result_to_hud, status_message_current, status_message_on_live_text,
-        string_difference_ratio, ColoredWord,
+        hud_session_max_height_reset,         push_preroll, refined_hud_session_accepted,
+        session_terminal_should_type, should_apply_live_model_result_to_hud,
+        status_message_current, status_message_on_live_text, string_difference_ratio,
+        wait_for_input_stream, AudioCaptureShared, CaptureMode, ColoredWord,
     };
+
+    fn test_capture_shared() -> std::sync::Arc<std::sync::Mutex<AudioCaptureShared>> {
+        std::sync::Arc::new(std::sync::Mutex::new(AudioCaptureShared {
+            mode: CaptureMode::Off,
+            bytes: Vec::new(),
+            preroll: Vec::new(),
+            rebuild_requested: false,
+            stream_build_error: None,
+            stream_build_error_seq: 0,
+            stream_live: false,
+            rebuild_seq: 0,
+            stream_live_seq: 0,
+        }))
+    }
+
+    #[test]
+    fn flush_done_and_empty_result_do_not_open_typing() {
+        assert!(!session_terminal_should_type("flush_done", ""));
+        assert!(!session_terminal_should_type("flush_done", "   "));
+        assert!(!session_terminal_should_type("result", ""));
+        assert!(!session_terminal_should_type("result", "\n"));
+        assert!(session_terminal_should_type("result", "hello"));
+    }
+
+    #[test]
+    fn preroll_ring_caps_at_three_seconds_mono() {
+        let mut buf = vec![0u8; super::PREROLL_MAX_BYTES];
+        push_preroll(&mut buf, &[1, 2, 3, 4]);
+        assert_eq!(buf.len(), super::PREROLL_MAX_BYTES);
+        assert_eq!(&buf[buf.len() - 4..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn wait_for_input_stream_returns_none_when_already_live_for_seq() {
+        let shared = test_capture_shared();
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.rebuild_seq = 1;
+            guard.stream_live_seq = 1;
+            guard.stream_live = true;
+        }
+        assert!(wait_for_input_stream(&shared, 1).is_none());
+    }
+
+    #[test]
+    fn wait_for_input_stream_returns_rebuild_failure() {
+        let shared = test_capture_shared();
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.stream_build_error = Some("device gone".into());
+            guard.stream_build_error_seq = 1;
+        }
+        assert_eq!(
+            wait_for_input_stream(&shared, 1).as_deref(),
+            Some("device gone")
+        );
+    }
+
+    #[test]
+    fn wait_for_input_stream_waits_after_stale_error_cleared() {
+        let shared = test_capture_shared();
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.stream_build_error = Some("stale open failure".into());
+            guard.stream_live = false;
+            guard.stream_build_error = None;
+            guard.rebuild_seq = 1;
+        }
+        let shared_bg = shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut guard = shared_bg.lock().expect("lock");
+            guard.stream_live_seq = 1;
+            guard.stream_live = true;
+        });
+        assert!(wait_for_input_stream(&shared, 1).is_none());
+    }
+
+    #[test]
+    fn wait_for_input_stream_times_out_without_same_thread_deadlock() {
+        let shared = test_capture_shared();
+        let err = wait_for_input_stream(&shared, 1);
+        assert_eq!(
+            err.as_deref(),
+            Some("Microphone stream did not start")
+        );
+    }
+
+    #[test]
+    fn wait_for_input_stream_requires_fresh_live_after_rebuild_reset() {
+        let shared = test_capture_shared();
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.stream_live = true;
+            guard.stream_live_seq = 0;
+            guard.stream_live = false;
+            guard.stream_build_error = None;
+            guard.rebuild_seq = 1;
+        }
+        let shared_bg = shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let mut guard = shared_bg.lock().expect("lock");
+            guard.stream_live_seq = 1;
+            guard.stream_live = true;
+        });
+        assert!(wait_for_input_stream(&shared, 1).is_none());
+    }
+
+    #[test]
+    fn wait_for_input_stream_ignores_stale_live_from_older_rebuild_generation() {
+        let shared = test_capture_shared();
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.rebuild_seq = 2;
+            guard.stream_live = true;
+            guard.stream_live_seq = 1;
+        }
+        let shared_bg = shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut guard = shared_bg.lock().expect("lock");
+            guard.stream_live_seq = 2;
+        });
+        assert!(wait_for_input_stream(&shared, 2).is_none());
+    }
+
+    #[test]
+    fn wait_for_input_stream_ignores_stale_build_error_from_older_generation() {
+        let shared = test_capture_shared();
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.rebuild_seq = 2;
+            guard.stream_build_error = Some("old failure".into());
+            guard.stream_build_error_seq = 1;
+        }
+        let shared_bg = shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut guard = shared_bg.lock().expect("lock");
+            guard.stream_live_seq = 2;
+            guard.stream_live = true;
+        });
+        assert!(wait_for_input_stream(&shared, 2).is_none());
+    }
+
+    #[test]
+    fn wait_for_input_stream_returns_current_generation_build_failure() {
+        let shared = test_capture_shared();
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.rebuild_seq = 2;
+            guard.stream_build_error = Some("current failure".into());
+            guard.stream_build_error_seq = 2;
+        }
+        assert_eq!(
+            wait_for_input_stream(&shared, 2).as_deref(),
+            Some("current failure")
+        );
+    }
+
+    #[test]
+    fn wait_for_input_stream_times_out_when_only_stale_generation_goes_live() {
+        let shared = test_capture_shared();
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.rebuild_seq = 2;
+        }
+        let shared_bg = shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let mut guard = shared_bg.lock().expect("lock");
+            guard.stream_live_seq = 1;
+            guard.stream_live = true;
+        });
+        assert_eq!(
+            wait_for_input_stream(&shared, 2).as_deref(),
+            Some("Microphone stream did not start")
+        );
+    }
 
     #[test]
     fn hud_layout_caption_width_is_fifty_two_chars() {
