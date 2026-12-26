@@ -333,13 +333,88 @@ fn apply_spoken_commands(text: &str) -> String {
 
 const GLOSSARY_INTRO: &str = "The speaker often says these terms; restore their exact spelling when something sounds like one of them: ";
 
-fn with_glossary(rules: &str) -> String {
-    let terms: Vec<String> = fs::read_to_string(glossary_path())
-        .unwrap_or_default()
-        .lines()
+/// Sibling of `glossary.txt`, written by `whisper-learn-sync`. Kept separate so
+/// auto-learned terms never rewrite the hand-edited `glossary.txt`.
+fn learned_glossary_path() -> PathBuf {
+    glossary_path().with_file_name("learned-glossary.txt")
+}
+
+/// Personal style notes. Read live on every refinement.
+fn style_profile_path() -> PathBuf {
+    glossary_path().with_file_name("style-profile.txt")
+}
+
+/// Glossary lines: trimmed, blanks and `#` comments dropped, in file order.
+pub(crate) fn parse_glossary_terms(raw: &str) -> Vec<String> {
+    raw.lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+/// Hand list first, then learned terms not already present (case-insensitive).
+pub(crate) fn merge_glossary_terms(hand: Vec<String>, learned: Vec<String>) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::new();
+    for term in hand.into_iter().chain(learned) {
+        if !merged.iter().any(|seen| seen.eq_ignore_ascii_case(&term)) {
+            merged.push(term);
+        }
+    }
+    merged
+}
+
+fn load_glossary_terms() -> Vec<String> {
+    let hand = parse_glossary_terms(&fs::read_to_string(glossary_path()).unwrap_or_default());
+    let learned =
+        parse_glossary_terms(&fs::read_to_string(learned_glossary_path()).unwrap_or_default());
+    merge_glossary_terms(hand, learned)
+}
+
+/// Longest style profile handed to the model, in characters.
+const STYLE_PROFILE_MAX_CHARS: usize = 1200;
+
+const STYLE_PROFILE_INTRO: &str = "Speaker style and recurring fixes:";
+
+/// Style lines: trimmed, blanks and `#` comments (including the auto-learned
+/// markers) dropped. Capped at ~1200 chars, cut at a line boundary when one
+/// fits, so the prompt stays short.
+pub(crate) fn parse_style_profile(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
+    let mut out = String::new();
+    for line in lines {
+        let sep = if out.is_empty() { 0 } else { 1 };
+        if out.chars().count() + sep + line.chars().count() > STYLE_PROFILE_MAX_CHARS {
+            if out.is_empty() {
+                out = line.chars().take(STYLE_PROFILE_MAX_CHARS).collect();
+            }
+            break;
+        }
+        if sep == 1 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn load_style_profile() -> String {
+    parse_style_profile(&fs::read_to_string(style_profile_path()).unwrap_or_default())
+}
+
+/// Append the style profile to a finished system prompt. Empty is a no-op.
+pub(crate) fn append_style_profile(prompt: &str, style: &str) -> String {
+    if style.trim().is_empty() {
+        return prompt.to_string();
+    }
+    format!("{prompt}\n\n{STYLE_PROFILE_INTRO}\n{style}")
+}
+
+fn with_glossary(rules: &str) -> String {
+    let terms = load_glossary_terms();
 
     let base = if terms.is_empty() {
         rules.to_string()
@@ -857,7 +932,12 @@ async fn refine_text_with_llm(raw_text: &str) -> String {
         return apply_eous_design_phrase(raw_text);
     };
 
-    let mut messages = vec![serde_json::json!({ "role": "system", "content": with_glossary(job.rules) })];
+    // Style notes guide the punctuate pass only; the opt-in answer pass writes prose.
+    let mut system = with_glossary(job.rules);
+    if job.mode == "punctuate" {
+        system = append_style_profile(&system, &load_style_profile());
+    }
+    let mut messages = vec![serde_json::json!({ "role": "system", "content": system })];
     for (user, assistant) in job.shots {
         messages.push(serde_json::json!({ "role": "user", "content": user }));
         messages.push(serde_json::json!({ "role": "assistant", "content": assistant }));
@@ -1790,6 +1870,70 @@ mod tests {
         assert_eq!(
             super::apply_spoken_commands_with("hello , world", &cfg),
             "hello, world"
+        );
+    }
+
+    #[test]
+    fn style_profile_strips_comments_and_blank_lines() {
+        let raw = "# Personal style\n\nKeep my phrasing.\n   \n# BEGIN AUTO-LEARNED\n  sand -> send  \n# END AUTO-LEARNED\n";
+        assert_eq!(
+            super::parse_style_profile(raw),
+            "Keep my phrasing.\nsand -> send"
+        );
+        let prompt = super::append_style_profile("RULES", &super::parse_style_profile(raw));
+        assert_eq!(
+            prompt,
+            "RULES\n\nSpeaker style and recurring fixes:\nKeep my phrasing.\nsand -> send"
+        );
+    }
+
+    #[test]
+    fn style_profile_missing_or_empty_is_noop() {
+        assert_eq!(super::parse_style_profile(""), "");
+        assert_eq!(
+            super::parse_style_profile("# only comments\n\n# BEGIN AUTO-LEARNED\n"),
+            ""
+        );
+        assert_eq!(super::append_style_profile("RULES", ""), "RULES");
+        let missing = std::env::temp_dir().join("whisper-overlay-no-such-style-profile.txt");
+        let _ = std::fs::remove_file(&missing);
+        let raw = std::fs::read_to_string(&missing).unwrap_or_default();
+        assert_eq!(super::parse_style_profile(&raw), "");
+    }
+
+    #[test]
+    fn style_profile_is_capped() {
+        let line = "x".repeat(100);
+        let raw = std::iter::repeat(line.clone())
+            .take(30)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = super::parse_style_profile(&raw);
+        assert!(parsed.chars().count() <= super::STYLE_PROFILE_MAX_CHARS);
+        // Whole lines only: 11 lines of 100 plus 10 newlines = 1110 chars.
+        assert_eq!(parsed.lines().count(), 11);
+        assert!(parsed.lines().all(|l| l.len() == 100));
+        let single = "y".repeat(5000);
+        assert_eq!(
+            super::parse_style_profile(&single).chars().count(),
+            super::STYLE_PROFILE_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn learned_glossary_merges_after_hand_list_without_duplicates() {
+        let hand = super::parse_glossary_terms("# hand\nNoctalia\nniri\n\nGrok\n");
+        let learned = super::parse_glossary_terms(
+            "# learned\nniri\nTVthat\nGROK\n\n# note\nStrataCorrect\nTVthat\n",
+        );
+        assert_eq!(
+            super::merge_glossary_terms(hand, learned),
+            vec!["Noctalia", "niri", "Grok", "TVthat", "StrataCorrect"]
+        );
+        let hand_only = super::parse_glossary_terms("Noctalia\nniri\n");
+        assert_eq!(
+            super::merge_glossary_terms(hand_only, super::parse_glossary_terms("")),
+            vec!["Noctalia", "niri"]
         );
     }
 }
