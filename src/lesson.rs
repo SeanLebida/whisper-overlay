@@ -7,8 +7,6 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::app::UiAction;
@@ -1642,10 +1640,9 @@ async fn publish_grammar(session_id: u64, message: &str) {
 
 pub(crate) async fn judge_lesson(typed: &str, sent: &str) -> crate::learning::JudgeReply {
     let user = format!("<dictated>\n{typed}\n</dictated>\n<sent>\n{sent}\n</sent>");
-    let body = tokio::time::timeout(Duration::from_secs(8), request_judge(&user)).await;
-    match body {
-        Ok(Some(content)) => parse_judge(judge_json(&content)),
-        _ => {
+    match request_judge(&user).await {
+        Some(content) => parse_judge(judge_json(&content)),
+        None => {
             eprintln!("dictation judge failed; keeping the aligner result");
             parse_judge("")
         }
@@ -1653,38 +1650,35 @@ pub(crate) async fn judge_lesson(typed: &str, sent: &str) -> crate::learning::Ju
 }
 
 fn judge_json(content: &str) -> &str {
-    let trimmed = content.trim();
+    let after_think = if let Some((_, after)) = content.split_once("</think>") {
+        after
+    } else if content.contains("<think>") {
+        return "";
+    } else {
+        content
+    };
+    let trimmed = after_think.trim();
     match (trimmed.find('{'), trimmed.rfind('}')) {
         (Some(start), Some(end)) if end >= start => &trimmed[start..=end],
         _ => trimmed,
     }
 }
 
-async fn request_judge(user: &str) -> Option<String> {
-    let payload = serde_json::json!({
+fn judge_request_payload(user: &str) -> Value {
+    serde_json::json!({
+        "model": crate::keyboard::LOCAL_LLM_MODEL,
         "messages": [
             {"role": "system", "content": JUDGE_SYSTEM},
             {"role": "user", "content": user},
         ],
         "temperature": 0,
         "max_tokens": 512,
-    });
-    let body = payload.to_string();
-    let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let mut stream = TcpStream::connect("127.0.0.1:8080").await.ok()?;
-    stream.write_all(req.as_bytes()).await.ok()?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.ok()?;
-    let resp_str = String::from_utf8_lossy(&response);
-    let body_start = resp_str.find("\r\n\r\n").map(|index| index + 4)?;
-    let json: Value = serde_json::from_str(&resp_str[body_start..]).ok()?;
-    json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(str::to_string)
+    })
+}
+
+async fn request_judge(user: &str) -> Option<String> {
+    let payload = judge_request_payload(user);
+    crate::keyboard::post_local_llm_chat(&payload, Duration::from_secs(8), "judge").await
 }
 
 #[cfg(test)]
@@ -3039,5 +3033,21 @@ mod tests {
             JUDGE_SYSTEM,
             r#"You compare a dictated line with the line the speaker sent. Return JSON only: {"pairs":[{"original":"","preferred":"","type":"spelling"}],"grammar":[{"message":""}]}. type is spelling, grammar, or capitalization. pairs are mishearings, not rewrites. grammar lists problems in the sent line. Do not rewrite the line. If a clear agreement or contraction error remains, name it; still do not rewrite."#
         );
+    }
+
+    #[test]
+    fn judge_request_targets_local_fast_model() {
+        let payload = judge_request_payload("<dictated>a</dictated>");
+        assert_eq!(payload["model"], "local-fast");
+        assert_eq!(payload["messages"][0]["content"], JUDGE_SYSTEM);
+        assert_eq!(payload["messages"][1]["content"], "<dictated>a</dictated>");
+    }
+
+    #[test]
+    fn judge_json_strips_think_blocks() {
+        let with_think = "<think>considering {\"pairs\":[]}</think>\n{\"pairs\":[],\"grammar\":[]}";
+        assert_eq!(judge_json(with_think), r#"{"pairs":[],"grammar":[]}"#);
+        let unclosed = "<think>still thinking {\"pairs\":[]}";
+        assert_eq!(judge_json(unclosed), "");
     }
 }

@@ -71,26 +71,34 @@ pub(crate) fn hud_caption_width_chars() -> i32 {
     44
 }
 
-fn write_noctalia_hud_state(state: &str, label: &str, preview: &str) {
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    let path = std::path::PathBuf::from(&runtime_dir).join("whisper-hud-state.json");
-    let tmp = std::path::PathBuf::from(&runtime_dir).join("whisper-hud-state.json.tmp");
+pub(crate) fn noctalia_hud_state_json(state: &str, label: &str, preview: &str) -> String {
     let clean_preview: String = preview
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let clipped: String = if clean_preview.chars().count() > 64 {
-        let skip = clean_preview.chars().count() - 64;
+    let count = clean_preview.chars().count();
+    let clipped: String = if count > 64 {
+        let skip = count - 64;
         format!("…{}", clean_preview.chars().skip(skip).collect::<String>())
     } else {
         clean_preview
     };
-    let payload = json!({
+    json!({
         "state": state,
         "label": label,
         "preview": clipped,
     })
-    .to_string();
+    .to_string()
+}
+
+fn write_noctalia_hud_state(state: &str, label: &str, preview: &str) {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let path = runtime_dir.join("whisper-hud-state.json");
+    let tmp = runtime_dir.join(format!("whisper-hud-state.json.{}.tmp", std::process::id()));
+    let payload = noctalia_hud_state_json(state, label, preview);
     if std::fs::write(&tmp, payload).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
@@ -167,7 +175,7 @@ pub(crate) fn noctalia_animation_duration_ms(config: Option<&str>) -> u32 {
         };
         let value = value.trim().trim_matches('"').trim_matches('\'');
         match key.trim() {
-            "enabled" => enabled = value != "false",
+            "enabled" => enabled = !value.eq_ignore_ascii_case("false"),
             "speed" => {
                 if let Ok(parsed) = value.parse::<f64>() {
                     if parsed.is_finite() && parsed > 0.0 {
@@ -203,7 +211,11 @@ fn noctalia_config_path() -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            home.join(".config")
         });
     base.join("noctalia").join("config.toml")
 }
@@ -236,7 +248,7 @@ fn hud_slide_in(
         window.set_visible(true);
     }
     if revealer.reveals_child() {
-        // Already open or opening (possibly mid slide-up, which reverses).
+        // Already open or sliding in.
         revealer.set_reveal_child(true);
     } else if was_hidden && revealer.transition_duration() > 0 {
         // Let the freshly mapped window paint one collapsed frame first,
@@ -249,6 +261,7 @@ fn hud_slide_in(
             }
         });
     } else {
+        // Either animation is disabled or the window is mid slide-up, so reverse immediately.
         revealer.set_reveal_child(true);
     }
 }
@@ -426,6 +439,7 @@ async fn set_disconnect_status(ui_sender: &mpsc::Sender<UiAction>, message: &ser
 fn discard_offered(pending: &mut VecDeque<u64>) {
     while let Some(id) = pending.pop_front() {
         crate::lesson::discard_flushed_audio(id);
+        crate::dataset::discard_flushed_audio(id);
     }
 }
 
@@ -805,9 +819,6 @@ async fn handle_connection(
             drain_preroll_into_live(&audio_shared, &audio_tx);
 
             let mut utterance = Vec::<u8>::new();
-            // Copy of this session's 16 kHz mono PCM for the opt-in voice dataset
-            // (capped at 5 minutes). Cleared when the connection starts.
-            let mut dataset_pcm = Vec::<u8>::new();
             let mut capture_audio = true;
             // Ids this connection offered, in flush order. A terminal may take
             // only the id from its own offer. A break drops whatever is left.
@@ -864,7 +875,7 @@ async fn handle_connection(
                                         .await
                                         .unwrap();
                                 } else {
-                                    eprintln!("ignoring unsolicited message: {}", message.to_string());
+                                    eprintln!("ignoring unsolicited message: {}", message);
                                 }
                             },
                             Err(e) => {
@@ -897,11 +908,6 @@ async fn handle_connection(
                         );
                         if capture_audio {
                             crate::lesson::snapshot_pcm(&data, &mut utterance);
-                            crate::dataset::append_capped(
-                                &mut dataset_pcm,
-                                &data,
-                                crate::dataset::MAX_UTTERANCE_BYTES,
-                            );
                         }
 
                         if let Err(e) = send_audio_data(&mut socket_write, &data).await {
@@ -926,19 +932,14 @@ async fn handle_connection(
                                         audio_shared.lock().expect("audio shared lock");
                                     crate::lesson::take_residual(&mut guard.bytes, &mut utterance)
                                 };
-                                crate::dataset::append_capped(
-                                    &mut dataset_pcm,
-                                    &residual,
-                                    crate::dataset::MAX_UTTERANCE_BYTES,
-                                );
                                 capture_audio = false;
+                                let dataset_pcm = crate::dataset::copy_if_enabled(&utterance);
                                 let offered_id = crate::lesson::offer_flushed_audio(std::mem::take(
                                     &mut utterance,
                                 ));
-                                crate::dataset::stash_flushed_audio(
-                                    offered_id,
-                                    &std::mem::take(&mut dataset_pcm),
-                                );
+                                if let Some(pcm) = dataset_pcm {
+                                    crate::dataset::stash_flushed_audio(offered_id, pcm);
+                                }
                                 pending_offers.push_back(offered_id);
                                 if let Err(e) = send_audio_data(&mut socket_write, &residual).await {
                                     eprintln!("could not write audio data to socket: {}", e);
@@ -1027,13 +1028,7 @@ const DEFAULT_CONFIDENCE_RAMP: [&str; 5] =
     ["#e60000", "#e67300", "#e5e600", "#73e600", "#00e600"];
 
 fn load_confidence_ramp() -> Vec<String> {
-    let path = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config")
-        })
-        .join("whisper-overlay")
-        .join("gradient.txt");
+    let path = crate::keyboard::whisper_config_dir().join("gradient.txt");
 
     let stops: Vec<String> = std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -1343,6 +1338,7 @@ fn build_ui(app: &Application, opts: Command) {
                                         typing_session_id = Some(session_id);
                                         let asr_plain = to_type.replace('\n', " ").trim().to_string();
                                         if !asr_plain.is_empty() {
+                                            write_noctalia_hud_state("refining", "Refining", &asr_plain);
                                             let preview = hud_markup_for_result_preview(&line_markup);
                                             live_text.set_markup(&preview);
                                             live_text.set_visible(true);
@@ -1360,15 +1356,18 @@ fn build_ui(app: &Application, opts: Command) {
                                         {
                                             if let Some(id) = utterance_id {
                                                 crate::lesson::discard_flushed_audio(id);
+                                                crate::dataset::discard_flushed_audio(id);
                                             }
                                         }
                                     } else if let Some(id) = utterance_id {
                                         crate::lesson::discard_flushed_audio(id);
+                                        crate::dataset::discard_flushed_audio(id);
                                     }
                                 }
                                 "flush_done" => {
                                     if let Some(id) = utterance_id {
                                         crate::lesson::discard_flushed_audio(id);
+                                        crate::dataset::discard_flushed_audio(id);
                                     }
                                 }
                                 _ => {}
@@ -1377,6 +1376,7 @@ fn build_ui(app: &Application, opts: Command) {
                         Err(e) => {
                             if let Some(id) = utterance_id {
                                 crate::lesson::discard_flushed_audio(id);
+                                crate::dataset::discard_flushed_audio(id);
                             }
                             eprintln!("error: ignoring invalid model result data: {e}");
                         }
@@ -1916,7 +1916,23 @@ mod tests {
     }
 
     #[test]
-    fn hud_layout_caption_width_is_fifty_two_chars() {
+    fn noctalia_hud_state_json_clips_long_preview_and_collapses_whitespace() {
+        let short = super::noctalia_hud_state_json("listening", "Listening", "hello\n   world");
+        let v: serde_json::Value = serde_json::from_str(&short).unwrap();
+        assert_eq!(v["state"], "listening");
+        assert_eq!(v["label"], "Listening");
+        assert_eq!(v["preview"], "hello world");
+
+        let long_preview = "a".repeat(80);
+        let long = super::noctalia_hud_state_json("refining", "Refining", &long_preview);
+        let v: serde_json::Value = serde_json::from_str(&long).unwrap();
+        let preview = v["preview"].as_str().unwrap();
+        assert!(preview.starts_with('…'));
+        assert_eq!(preview.chars().count(), 65);
+    }
+
+    #[test]
+    fn hud_layout_caption_width_is_forty_four_chars() {
         assert_eq!(hud_caption_width_chars(), 44);
     }
 
@@ -2027,7 +2043,7 @@ mod tests {
         use crate::keyboard::apply_local_dictation_repairs;
 
         let asr = "say EOS design";
-        let phrase_only = apply_local_dictation_repairs(&asr);
+        let phrase_only = apply_local_dictation_repairs(asr);
         assert_eq!(phrase_only, "say EOUS design");
         let session = "<span color=\"#aabbcc\">say</span> <span color=\"#aabbcc\">EOS</span> <span color=\"#aabbcc\">design</span>";
         let preview = hud_markup_for_result_preview(session);

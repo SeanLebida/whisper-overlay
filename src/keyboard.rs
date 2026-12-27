@@ -152,15 +152,26 @@ fn next_word(s: &str) -> &str {
     &s[..end]
 }
 
+/// XDG config directory for whisper-overlay (`$XDG_CONFIG_HOME/whisper-overlay`
+/// when absolute, otherwise `$HOME/.config/whisper-overlay`).
+pub(crate) fn whisper_config_dir() -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            home.join(".config")
+        });
+    config.join("whisper-overlay")
+}
+
 /// User-editable list of terms the ASR keeps mangling (Mod+R, niri, ydotool...).
 /// Read on every refinement so edits take effect without a restart.
 fn glossary_path() -> PathBuf {
-    let config = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config")
-        });
-    config.join("whisper-overlay").join("glossary.txt")
+    whisper_config_dir().join("glossary.txt")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,23 +193,19 @@ pub(crate) struct CommandsConfig {
 }
 
 fn commands_path() -> PathBuf {
-    let config = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config")
-        });
-    config.join("whisper-overlay").join("commands.txt")
+    whisper_config_dir().join("commands.txt")
 }
 
 pub(crate) fn parse_commands_config(raw: &str) -> CommandsConfig {
     let mut newline_mode = NewlineMode::ShiftEnter;
     let mut commands = Vec::new();
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let line = line.trim_end_matches('\r');
+        let trimmed_start = line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
             continue;
         }
-        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+        let Some((lhs, rhs)) = trimmed_start.split_once('=') else {
             continue;
         };
         let key = lhs.trim();
@@ -225,7 +232,7 @@ pub(crate) fn parse_commands_config(raw: &str) -> CommandsConfig {
             boundary_only,
         });
     }
-    commands.sort_by(|a, b| b.phrase.len().cmp(&a.phrase.len()));
+    commands.sort_by_key(|cmd| std::cmp::Reverse(cmd.phrase.len()));
     CommandsConfig {
         newline_mode,
         commands,
@@ -263,6 +270,7 @@ fn fix_punctuation_spacing(input: &str) -> String {
     out.split('\n')
         .map(|line| {
             let leading_bullet = line.starts_with("- ");
+            let trailing_bullet = line.trim_end() == "-" && line.ends_with("- ");
             let mut collapsed = String::with_capacity(line.len());
             let mut prev_space = false;
             for ch in line.trim_end().chars() {
@@ -276,7 +284,9 @@ fn fix_punctuation_spacing(input: &str) -> String {
                     prev_space = false;
                 }
             }
-            if leading_bullet {
+            if trailing_bullet {
+                "- ".to_string()
+            } else if leading_bullet {
                 collapsed
             } else {
                 collapsed.trim_start().to_string()
@@ -385,9 +395,11 @@ pub(crate) fn parse_style_profile(raw: &str) -> String {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
     let mut out = String::new();
+    let mut out_chars = 0usize;
     for line in lines {
-        let sep = if out.is_empty() { 0 } else { 1 };
-        if out.chars().count() + sep + line.chars().count() > STYLE_PROFILE_MAX_CHARS {
+        let sep = usize::from(!out.is_empty());
+        let line_chars = line.chars().count();
+        if out_chars + sep + line_chars > STYLE_PROFILE_MAX_CHARS {
             if out.is_empty() {
                 out = line.chars().take(STYLE_PROFILE_MAX_CHARS).collect();
             }
@@ -397,6 +409,7 @@ pub(crate) fn parse_style_profile(raw: &str) -> String {
             out.push('\n');
         }
         out.push_str(line);
+        out_chars += sep + line_chars;
     }
     out
 }
@@ -729,36 +742,34 @@ pub(crate) fn apply_local_dictation_repairs_with(
 
 pub(crate) fn apply_local_dictation_repairs(text: &str) -> String {
     let terms = load_glossary_name_terms();
-    let grok_surface = grok_surface_from_terms(&terms);
-    let phrased = apply_eous_design_phrase(text);
-    let me_testing = apply_me_testing_fused(&phrased);
-    let grok_neighbor = apply_grok_design_neighbor(&me_testing, grok_surface);
-    apply_glossary_near_miss(&grok_neighbor)
+    crate::learning::with_known_words(|known| apply_local_dictation_repairs_with(text, &terms, known))
 }
 
 pub(crate) fn polish_after_refine(raw_text: &str, kept: &str) -> String {
     apply_eous_design_phrase(&clamp_refine_hearing(raw_text, kept))
 }
 
-fn load_glossary_name_terms() -> Vec<String> {
-    let Ok(text) = fs::read_to_string(glossary_path()) else {
-        return Vec::new();
-    };
+/// Filter merged glossary terms (hand + learned) down to single ASCII words of
+/// at least four letters for local near-miss repair.
+pub(crate) fn filter_glossary_name_terms(merged: Vec<String>) -> Vec<String> {
     let mut terms = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.split_whitespace().count() != 1 {
+    for term in merged {
+        if term.split_whitespace().count() != 1
+            || term.len() < 4
+            || !term.chars().all(|c| c.is_ascii_alphabetic())
+        {
             continue;
         }
-        if line.len() < 4 || !line.chars().all(|c| c.is_ascii_alphabetic()) {
+        if terms.iter().any(|seen: &String| seen.eq_ignore_ascii_case(&term)) {
             continue;
         }
-        if terms.iter().any(|term: &String| term.eq_ignore_ascii_case(line)) {
-            continue;
-        }
-        terms.push(line.to_string());
+        terms.push(term);
     }
     terms
+}
+
+fn load_glossary_name_terms() -> Vec<String> {
+    filter_glossary_name_terms(load_glossary_terms())
 }
 
 fn is_closed_class(word: &str) -> bool {
@@ -867,11 +878,6 @@ fn glossary_near_miss_token(
     }
 }
 
-pub(crate) fn apply_glossary_near_miss(text: &str) -> String {
-    let terms = load_glossary_name_terms();
-    crate::learning::with_known_words(|known| apply_glossary_near_miss_with(text, &terms, known))
-}
-
 fn clean_model_text(content: &str) -> Option<String> {
     let after_think = if let Some((_, after)) = content.split_once("</think>") {
         after
@@ -897,11 +903,106 @@ fn clean_model_text(content: &str) -> Option<String> {
     }
 }
 
+pub(crate) const LOCAL_LLM_ADDR: &str = "127.0.0.1:8080";
+pub(crate) const LOCAL_LLM_MODEL: &str = "local-fast";
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body into raw bytes.
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let crlf = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[pos..pos + crlf]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += crlf + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        if pos + size + 2 > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        if &raw[pos + size..pos + size + 2] != b"\r\n" {
+            return None;
+        }
+        pos += size + 2;
+    }
+}
+
+/// Extract the JSON message content from a raw HTTP/1.1 response from llama-swap.
+/// Returns `Err(status_line)` on non-200 HTTP responses so callers can log them.
+pub(crate) fn parse_local_llm_http_response(response: &[u8]) -> Result<Option<String>, String> {
+    let Some(header_end) = response.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let headers = String::from_utf8_lossy(&response[..header_end]);
+    let status_line = headers.lines().next().unwrap_or("").trim();
+    if status_line.split_whitespace().nth(1) != Some("200") {
+        return Err(status_line.to_string());
+    }
+    let is_chunked = headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
+        })
+    });
+    let raw_body = &response[header_end + 4..];
+    let body_bytes = if is_chunked {
+        match decode_chunked_body(raw_body) {
+            Some(decoded) => decoded,
+            None => return Ok(None),
+        }
+    } else {
+        raw_body.to_vec()
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+        return Ok(None);
+    };
+    Ok(json["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_string))
+}
+
+/// POST a chat-completions JSON payload to the local llama-swap endpoint on `:8080`.
+pub(crate) async fn post_local_llm_chat(
+    payload: &serde_json::Value,
+    timeout: Duration,
+    label: &str,
+) -> Option<String> {
+    let body = payload.to_string();
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {LOCAL_LLM_ADDR}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let result = tokio::time::timeout(timeout, async {
+        let mut stream = TcpStream::connect(LOCAL_LLM_ADDR).await.ok()?;
+        stream.write_all(req.as_bytes()).await.ok()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.ok()?;
+        match parse_local_llm_http_response(&response) {
+            Ok(content) => content,
+            Err(status_line) => {
+                eprintln!(
+                    "local LLM ({label}) returned non-200 ({status_line}); falling back immediately"
+                );
+                None
+            }
+        }
+    })
+    .await;
+    result.ok().flatten()
+}
+
 pub(crate) struct FinalizedDictation {
     pub asr_plain: String,
     pub llm_heard: String,
     pub corrected: String,
     pub applied_note: Option<String>,
+    pub is_answer: bool,
 }
 
 /// Surfaces, clear-grammar, then phrase fix — one plain string for HUD and ydotool.
@@ -915,7 +1016,7 @@ pub(crate) fn dictation_corrected_plain(llm_heard: &str) -> (String, Option<Stri
 
 /// Bonsai refine, learned surfaces, then clear-grammar — same chain as typing.
 async fn finalize_dictation_line(asr_plain: &str) -> FinalizedDictation {
-    let llm_heard = refine_text_with_llm(asr_plain).await;
+    let (llm_heard, is_answer) = refine_text_with_llm(asr_plain).await;
     let (corrected_raw, applied_note) = dictation_corrected_plain(&llm_heard);
     let flattened = corrected_raw.replace(['\n', '\r'], " ");
     let corrected = apply_spoken_commands(flattened.trim());
@@ -924,13 +1025,15 @@ async fn finalize_dictation_line(asr_plain: &str) -> FinalizedDictation {
         llm_heard,
         corrected,
         applied_note,
+        is_answer,
     }
 }
 
-async fn refine_text_with_llm(raw_text: &str) -> String {
+async fn refine_text_with_llm(raw_text: &str) -> (String, bool) {
     let Some(job) = refine_job(raw_text) else {
-        return apply_eous_design_phrase(raw_text);
+        return (apply_eous_design_phrase(raw_text), false);
     };
+    let is_answer = job.mode == "answer";
 
     // Style notes guide the punctuate pass only; the opt-in answer pass writes prose.
     let mut system = with_glossary(job.rules);
@@ -945,41 +1048,25 @@ async fn refine_text_with_llm(raw_text: &str) -> String {
     messages.push(serde_json::json!({ "role": "user", "content": job.user }));
 
     let payload = serde_json::json!({
-        "model": "local-fast",
+        "model": LOCAL_LLM_MODEL,
         "messages": messages,
         "max_tokens": job.max_tokens,
         "temperature": 0.1
     });
 
-    let body = payload.to_string();
-    let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-
     // The text is no longer typed the instant it arrives, so a slower, better
     // refinement is affordable. 1.5s used to truncate longer dictations.
-    let result = tokio::time::timeout(Duration::from_millis(8000), async {
-        let mut stream = TcpStream::connect("127.0.0.1:8080").await.ok()?;
-        stream.write_all(req.as_bytes()).await.ok()?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await.ok()?;
-        let resp_str = String::from_utf8_lossy(&response);
-        let status_line = resp_str.lines().next().unwrap_or("");
-        if !status_line.contains(" 200 ") {
-            eprintln!("local LLM returned non-200 ({status_line}); falling back immediately");
-            return None;
-        }
-        let body_start = resp_str.find("\r\n\r\n")? + 4;
-        let json: serde_json::Value = serde_json::from_str(&resp_str[body_start..]).ok()?;
-        let content = json["choices"][0]["message"]["content"].as_str()?;
-        clean_model_text(content)
-    })
-    .await;
+    let refined = post_local_llm_chat(&payload, Duration::from_millis(8000), job.mode)
+        .await
+        .and_then(|content| clean_model_text(&content));
 
-    match result {
-        Ok(Some(refined)) => {
+    match refined {
+        Some(refined) => {
+            if is_answer {
+                eprintln!("Bonsai LLM transcript: {raw_text}");
+                eprintln!("Bonsai LLM refined text ({}): {refined}", job.mode);
+                return (refined, true);
+            }
             let kept = refine_word_budget(raw_text, &refined);
             let polished = polish_after_refine(raw_text, kept);
             if kept == raw_text && refined.split_whitespace().count() > raw_text.split_whitespace().count()
@@ -994,14 +1081,14 @@ async fn refine_text_with_llm(raw_text: &str) -> String {
                 eprintln!("Bonsai LLM transcript: {raw_text}");
                 eprintln!("Bonsai LLM refined text ({}): {polished}", job.mode);
             }
-            polished
+            (polished, false)
         }
-        _ => {
+        None => {
             eprintln!(
                 "Bonsai LLM refine ({}) failed; typing the transcript",
                 job.mode
             );
-            apply_eous_design_phrase(&job.fallback)
+            (apply_eous_design_phrase(&job.fallback), false)
         }
     }
 }
@@ -1030,7 +1117,8 @@ pub fn spawn_virtual_keyboard(
                 llm_heard: heard,
                 corrected,
                 applied_note,
-            } = finalize_dictation_line(&text).await;
+                is_answer,
+            } = finalize_dictation_line(text).await;
 
             // Show the refined text while it is being typed, so the user can see
             // what the LLM did without an extra keypress standing between
@@ -1044,8 +1132,16 @@ pub fn spawn_virtual_keyboard(
                 .await;
 
             // Opt-in voice dataset: hand (audio, raw ASR, refined text) to the
-            // background writer. Never blocks typing.
-            crate::dataset::record_finished(utterance_id, session_id, &asr_plain, &corrected);
+            // background writer. Never blocks typing. Skip answer passes so
+            // Q&A replies never get paired as ASR ground truth for the spoken
+            // question.
+            if is_answer {
+                if let Some(id) = utterance_id {
+                    crate::dataset::discard_flushed_audio(id);
+                }
+            } else {
+                crate::dataset::record_finished(utterance_id, session_id, &asr_plain, &corrected);
+            }
 
             // Aim the text at the window the dictation was started from, then
             // give focus back to wherever the user has moved on to.
@@ -1374,6 +1470,7 @@ fn state_dir() -> PathBuf {
 fn drop_utterance_audio(utterance_id: Option<u64>) {
     if let Some(id) = utterance_id {
         crate::lesson::discard_flushed_audio(id);
+        crate::dataset::discard_flushed_audio(id);
     }
 }
 
@@ -1904,8 +2001,7 @@ mod tests {
     #[test]
     fn style_profile_is_capped() {
         let line = "x".repeat(100);
-        let raw = std::iter::repeat(line.clone())
-            .take(30)
+        let raw = std::iter::repeat_n(line, 30)
             .collect::<Vec<_>>()
             .join("\n");
         let parsed = super::parse_style_profile(&raw);
@@ -1926,8 +2022,18 @@ mod tests {
         let learned = super::parse_glossary_terms(
             "# learned\nniri\nTVthat\nGROK\n\n# note\nStrataCorrect\nTVthat\n",
         );
+        let merged = super::merge_glossary_terms(hand, learned);
         assert_eq!(
-            super::merge_glossary_terms(hand, learned),
+            merged,
+            vec!["Noctalia", "niri", "Grok", "TVthat", "StrataCorrect"]
+        );
+        // Local near-miss name filter includes learned single-word terms too.
+        let with_multi = super::merge_glossary_terms(
+            merged,
+            super::parse_glossary_terms("Mod+R\nfoo bar\nabc\nNoctalia\n"),
+        );
+        assert_eq!(
+            super::filter_glossary_name_terms(with_multi),
             vec!["Noctalia", "niri", "Grok", "TVthat", "StrataCorrect"]
         );
         let hand_only = super::parse_glossary_terms("Noctalia\nniri\n");
@@ -1935,5 +2041,74 @@ mod tests {
             super::merge_glossary_terms(hand_only, super::parse_glossary_terms("")),
             vec!["Noctalia", "niri"]
         );
+    }
+
+    #[test]
+    fn spoken_commands_preserve_trailing_bullet_space_and_enter_mode() {
+        let cfg = super::parse_commands_config(
+            "newline_mode = enter\nbullet point = \\n- \nnew paragraph = \\n\\n\n",
+        );
+        assert_eq!(cfg.newline_mode, super::NewlineMode::Enter);
+        assert_eq!(
+            super::apply_spoken_commands_with("First item bullet point", &cfg),
+            "First item\n- "
+        );
+        assert_eq!(
+            dictation_payload(
+                &super::apply_spoken_commands_with("First item bullet point", &cfg),
+                false
+            ),
+            "First item\n- "
+        );
+        assert_eq!(
+            super::apply_spoken_commands_with("First item. Bullet point. Second item.", &cfg),
+            "First item.\n- Second item."
+        );
+        assert_eq!(
+            super::apply_spoken_commands_with("First. New paragraph. Second.", &cfg),
+            "First.\n\nSecond."
+        );
+    }
+
+    #[test]
+    fn local_llm_http_response_handles_plain_chunked_and_errors() {
+        let body = r#"{"choices":[{"message":{"content":"Hello world."}}]}"#;
+        let plain = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        assert_eq!(
+            super::parse_local_llm_http_response(plain.as_bytes()),
+            Ok(Some("Hello world.".to_string()))
+        );
+
+        let no_reason = format!("HTTP/1.1 200\r\n\r\n{body}");
+        assert_eq!(
+            super::parse_local_llm_http_response(no_reason.as_bytes()),
+            Ok(Some("Hello world.".to_string()))
+        );
+
+        let part1 = &body[..18];
+        let part2 = &body[18..];
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            part1,
+            part2.len(),
+            part2
+        );
+        assert_eq!(
+            super::parse_local_llm_http_response(chunked.as_bytes()),
+            Ok(Some("Hello world.".to_string()))
+        );
+
+        let err_resp = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(
+            super::parse_local_llm_http_response(err_resp),
+            Err("HTTP/1.1 400 Bad Request".to_string())
+        );
+
+        assert_eq!(super::parse_local_llm_http_response(b"truncated"), Ok(None));
     }
 }

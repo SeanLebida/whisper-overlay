@@ -27,14 +27,14 @@ pub(crate) const MAX_CLIPS_DIR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const STASH_CAP: usize = 8;
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 pub(crate) fn toggle_path() -> PathBuf {
-    let config = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home().join(".config"));
-    config.join("whisper-overlay").join("dataset-collect.enabled")
+    crate::keyboard::whisper_config_dir().join("dataset-collect.enabled")
 }
 
 pub(crate) fn dataset_dir() -> PathBuf {
@@ -55,20 +55,38 @@ pub(crate) fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) {
     buf.extend_from_slice(&chunk[..take]);
 }
 
-static STASH: Mutex<VecDeque<(u64, Vec<u8>)>> = Mutex::new(VecDeque::new());
-
-/// Park a copy of this flush's PCM under its utterance id.
-pub(crate) fn stash_flushed_audio(id: u64, pcm: &[u8]) {
+/// Copy a capped, even-aligned slice of `pcm` only when dataset collection is
+/// currently enabled, avoiding any extra buffer allocation when opted out.
+pub(crate) fn copy_if_enabled(pcm: &[u8]) -> Option<Vec<u8>> {
     if !collection_enabled_at(&toggle_path()) || pcm.is_empty() {
-        return;
+        return None;
     }
     let mut capped = Vec::with_capacity(pcm.len().min(MAX_UTTERANCE_BYTES));
     append_capped(&mut capped, pcm, MAX_UTTERANCE_BYTES);
+    (!capped.is_empty()).then_some(capped)
+}
+
+static STASH: Mutex<VecDeque<(u64, Vec<u8>)>> = Mutex::new(VecDeque::new());
+
+/// Park a pre-capped copy of this flush's PCM under its utterance id.
+pub(crate) fn stash_flushed_audio(id: u64, pcm: Vec<u8>) {
+    if pcm.is_empty() {
+        return;
+    }
     let mut stash = STASH.lock().unwrap_or_else(|p| p.into_inner());
     while stash.len() >= STASH_CAP {
         stash.pop_front();
     }
-    stash.push_back((id, capped));
+    stash.push_back((id, pcm));
+}
+
+/// Drop a stashed clip that will never be written (aborted flush, empty result,
+/// or spoken Q&A answer mode).
+pub(crate) fn discard_flushed_audio(id: u64) {
+    let mut stash = STASH.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(index) = stash.iter().position(|(held, _)| *held == id) {
+        stash.remove(index);
+    }
 }
 
 fn take_stashed(id: u64) -> Option<Vec<u8>> {
@@ -80,10 +98,10 @@ fn take_stashed(id: u64) -> Option<Vec<u8>> {
 /// Standard 44-byte RIFF/WAVE header + data: PCM, mono, 16 kHz, 16-bit.
 pub(crate) fn wav_bytes(pcm_s16le: &[u8]) -> Vec<u8> {
     let pcm = &pcm_s16le[..pcm_s16le.len() & !1];
-    let data_len = pcm.len() as u32;
+    let data_len = u32::try_from(pcm.len()).unwrap_or(u32::MAX - 36);
     let mut out = Vec::with_capacity(44 + pcm.len());
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36u32 + data_len).to_le_bytes());
+    out.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
@@ -240,7 +258,10 @@ fn write_job(job: Job, root: &Path, toggle: &Path) {
             path.display(),
             duration_secs(job.pcm.len())
         ),
-        Err(e) => eprintln!("voice-dataset: cannot append {}: {e}", manifest.display()),
+        Err(e) => {
+            eprintln!("voice-dataset: cannot append {}: {e}", manifest.display());
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -397,6 +418,17 @@ mod tests {
     }
 
     #[test]
+    fn discard_removes_only_matching_stashed_clip() {
+        let a = 900_001;
+        let b = 900_002;
+        stash_flushed_audio(a, vec![1, 2, 3, 4]);
+        stash_flushed_audio(b, vec![5, 6, 7, 8]);
+        discard_flushed_audio(a);
+        assert!(take_stashed(a).is_none());
+        assert_eq!(take_stashed(b), Some(vec![5, 6, 7, 8]));
+    }
+
+    #[test]
     fn writer_saves_clip_and_manifest_only_when_enabled() {
         let root = temp_dir("write");
         let toggle = root.join("dataset-collect.enabled");
@@ -423,6 +455,26 @@ mod tests {
         assert_eq!(v["audio_filepath"], wav.to_string_lossy().as_ref());
         let bytes = fs::read(&wav).unwrap();
         assert_eq!(bytes.len(), 44 + pcm.len());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writer_cleans_up_wav_when_manifest_append_fails() {
+        let root = temp_dir("manifest-err");
+        let toggle = root.join("dataset-collect.enabled");
+        fs::write(&toggle, "").unwrap();
+        // Force manifest open to fail by creating a directory at manifest.jsonl.
+        fs::create_dir_all(root.join("manifest.jsonl")).unwrap();
+        let job = Job {
+            pcm: vec![1u8; 16_000 * 2],
+            raw_text: "raw".into(),
+            final_text: "Hello there.".into(),
+            session_id: 9,
+            unix_ms: 1_798_300_000_111,
+        };
+        write_job(job, &root, &toggle);
+        let wav = root.join("clips/1798300000111-9.wav");
+        assert!(!wav.exists(), "orphan WAV should be removed if manifest append fails");
         let _ = fs::remove_dir_all(&root);
     }
 }
