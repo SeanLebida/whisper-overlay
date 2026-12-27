@@ -10,7 +10,9 @@ use gtk::{prelude::*, CssProvider};
 use gtk_layer_shell::{Layer, LayerShell};
 use serde::Deserialize;
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError};
@@ -66,7 +68,40 @@ pub(crate) fn status_message_on_live_text(
 
 /// Fixed caption column count for the dictation HUD (paired with `max_width_chars` on `live_text`).
 pub(crate) fn hud_caption_width_chars() -> i32 {
-    52
+    44
+}
+
+pub(crate) fn noctalia_hud_state_json(state: &str, label: &str, preview: &str) -> String {
+    let clean_preview: String = preview
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = clean_preview.chars().count();
+    let clipped: String = if count > 64 {
+        let skip = count - 64;
+        format!("…{}", clean_preview.chars().skip(skip).collect::<String>())
+    } else {
+        clean_preview
+    };
+    json!({
+        "state": state,
+        "label": label,
+        "preview": clipped,
+    })
+    .to_string()
+}
+
+fn write_noctalia_hud_state(state: &str, label: &str, preview: &str) {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let path = runtime_dir.join("whisper-hud-state.json");
+    let tmp = runtime_dir.join(format!("whisper-hud-state.json.{}.tmp", std::process::id()));
+    let payload = noctalia_hud_state_json(state, label, preview);
+    if std::fs::write(&tmp, payload).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 pub(crate) fn hud_session_max_height_reset() -> i32 {
@@ -109,6 +144,152 @@ fn bump_hud_layout_height_if_grown(
         *session_max_height = next;
         window.set_height_request(next);
     }
+}
+
+/// Used when Noctalia's config is absent or unreadable.
+const HUD_ANIMATION_FALLBACK_MS: u32 = 220;
+
+/// Slide duration for the HUD, mirroring Noctalia's [shell.animation].
+/// None means the config could not be read.
+pub(crate) fn noctalia_animation_duration_ms(config: Option<&str>) -> u32 {
+    let Some(text) = config else {
+        return HUD_ANIMATION_FALLBACK_MS;
+    };
+    let mut in_section = false;
+    let mut enabled = true;
+    let mut speed = 1.0_f64;
+    for raw in text.lines() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_section = line == "[shell.animation]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        match key.trim() {
+            "enabled" => enabled = !value.eq_ignore_ascii_case("false"),
+            "speed" => {
+                if let Ok(parsed) = value.parse::<f64>() {
+                    if parsed.is_finite() && parsed > 0.0 {
+                        speed = parsed;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !enabled {
+        return 0;
+    }
+    ((160.0 / speed.clamp(0.25, 3.0)).round() as u32).clamp(80, 450)
+}
+
+/// Drop a trailing # comment, ignoring # inside quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (None, '"') | (None, '\'') => quote = Some(c),
+            (Some(q), ch) if ch == q => quote = None,
+            (None, '#') => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn noctalia_config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            home.join(".config")
+        });
+    base.join("noctalia").join("config.toml")
+}
+
+fn read_noctalia_animation_duration_ms() -> u32 {
+    let text = std::fs::read_to_string(noctalia_config_path()).ok();
+    noctalia_animation_duration_ms(text.as_deref())
+}
+
+/// Show the HUD and slide it down out of the top bar. Cancels any pending
+/// hide, so a new dictation started while the last one slides away stays up.
+fn hud_slide_in(
+    window: &ApplicationWindow,
+    revealer: &gtk::Revealer,
+    hide_gen: &Rc<Cell<u64>>,
+    toggle_workaround: bool,
+) {
+    let gen = hide_gen.get().wrapping_add(1);
+    hide_gen.set(gen);
+    revealer.set_transition_duration(read_noctalia_animation_duration_ms());
+    let was_hidden = !window.is_visible();
+    if was_hidden && toggle_workaround {
+        // Just don't ask, this is not an oversight!
+        // If the window is not toggled, on, off, on, it won't show the first time.
+        // This is somehow related to hiding the window in connect_realize.
+        window.set_visible(true);
+        window.set_visible(false);
+        window.set_visible(true);
+    } else {
+        window.set_visible(true);
+    }
+    if revealer.reveals_child() {
+        // Already open or sliding in.
+        revealer.set_reveal_child(true);
+    } else if was_hidden && revealer.transition_duration() > 0 {
+        // Let the freshly mapped window paint one collapsed frame first,
+        // otherwise GTK snaps the revealer open instead of sliding.
+        let revealer = revealer.clone();
+        let hide_gen = hide_gen.clone();
+        glib::idle_add_local_once(move || {
+            if hide_gen.get() == gen {
+                revealer.set_reveal_child(true);
+            }
+        });
+    } else {
+        // Either animation is disabled or the window is mid slide-up, so reverse immediately.
+        revealer.set_reveal_child(true);
+    }
+}
+
+/// Slide the HUD back up into the bar, then unmap the window once the slide
+/// has finished, unless a newer show or hide has happened meanwhile.
+fn hud_slide_out(
+    window: &ApplicationWindow,
+    revealer: &gtk::Revealer,
+    hide_gen: &Rc<Cell<u64>>,
+) {
+    let gen = hide_gen.get().wrapping_add(1);
+    hide_gen.set(gen);
+    let duration = read_noctalia_animation_duration_ms();
+    revealer.set_transition_duration(duration);
+    revealer.set_reveal_child(false);
+    if duration == 0 || !window.is_visible() {
+        window.set_visible(false);
+        return;
+    }
+    let window = window.clone();
+    let hide_gen = hide_gen.clone();
+    glib::timeout_add_local_once(Duration::from_millis(u64::from(duration) + 25), move || {
+        if hide_gen.get() == gen {
+            window.set_visible(false);
+            window.queue_draw();
+        }
+    });
 }
 
 const LISTENING_CUE_MARKUP: &str =
@@ -258,6 +439,7 @@ async fn set_disconnect_status(ui_sender: &mpsc::Sender<UiAction>, message: &ser
 fn discard_offered(pending: &mut VecDeque<u64>) {
     while let Some(id) = pending.pop_front() {
         crate::lesson::discard_flushed_audio(id);
+        crate::dataset::discard_flushed_audio(id);
     }
 }
 
@@ -693,7 +875,7 @@ async fn handle_connection(
                                         .await
                                         .unwrap();
                                 } else {
-                                    eprintln!("ignoring unsolicited message: {}", message.to_string());
+                                    eprintln!("ignoring unsolicited message: {}", message);
                                 }
                             },
                             Err(e) => {
@@ -751,9 +933,13 @@ async fn handle_connection(
                                     crate::lesson::take_residual(&mut guard.bytes, &mut utterance)
                                 };
                                 capture_audio = false;
+                                let dataset_pcm = crate::dataset::copy_if_enabled(&utterance);
                                 let offered_id = crate::lesson::offer_flushed_audio(std::mem::take(
                                     &mut utterance,
                                 ));
+                                if let Some(pcm) = dataset_pcm {
+                                    crate::dataset::stash_flushed_audio(offered_id, pcm);
+                                }
                                 pending_offers.push_back(offered_id);
                                 if let Err(e) = send_audio_data(&mut socket_write, &residual).await {
                                     eprintln!("could not write audio data to socket: {}", e);
@@ -842,13 +1028,7 @@ const DEFAULT_CONFIDENCE_RAMP: [&str; 5] =
     ["#e60000", "#e67300", "#e5e600", "#73e600", "#00e600"];
 
 fn load_confidence_ramp() -> Vec<String> {
-    let path = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config")
-        })
-        .join("whisper-overlay")
-        .join("gradient.txt");
+    let path = crate::keyboard::whisper_config_dir().join("gradient.txt");
 
     let stops: Vec<String> = std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -953,6 +1133,20 @@ fn build_ui(app: &Application, opts: Command) {
     status_label.add_css_class("connection-status");
     main_box.append(&status_label);
 
+    // Slide-down / slide-up like Noctalia's attached panels. The revealer is
+    // the window child; main_box keeps the panel styling and measurement.
+    let animation_ms = read_noctalia_animation_duration_ms();
+    let revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .transition_duration(animation_ms)
+        .reveal_child(false)
+        .can_target(false)
+        .can_focus(false)
+        .child(&main_box)
+        .build();
+    revealer.add_css_class("hud-revealer");
+    let hide_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+
     // Create a new window and present it
     let window = ApplicationWindow::builder()
         .application(app)
@@ -963,14 +1157,15 @@ fn build_ui(app: &Application, opts: Command) {
         .can_target(false)
         .focusable(false)
         .default_height(0)
-        .child(&main_box)
+        .child(&revealer)
         .build();
 
     window.init_layer_shell();
-    window.set_layer(Layer::Overlay);
+    window.set_layer(Layer::Top);
     window.set_keyboard_mode(gtk_layer_shell::KeyboardMode::None);
-    window.set_anchor(gtk_layer_shell::Edge::Bottom, true);
-    window.set_margin(gtk_layer_shell::Edge::Bottom, 200);
+    window.set_anchor(gtk_layer_shell::Edge::Top, true);
+    window.set_margin(gtk_layer_shell::Edge::Top, 0);
+    write_noctalia_hud_state("idle", "", "");
     window.set_namespace("whisper-overlay");
 
     window.connect_realize(|window| {
@@ -1007,7 +1202,7 @@ fn build_ui(app: &Application, opts: Command) {
     spawn_virtual_keyboard(virtual_keyboard_receiver, ui_sender.clone()).expect("Failed to spawn virutal keyboard");
 
     // Ui updater
-    glib::spawn_future_local(glib::clone!(@strong window, @strong main_box, @strong live_text => async move {
+    glib::spawn_future_local(glib::clone!(@strong window, @strong main_box, @strong live_text, @strong revealer, @strong hide_gen => async move {
         // Local patch: history used to expire after 6s, so a long dictation
         // scrolled away what had already been said. Keep every line of the
         // session instead and clear it when the next session connects.
@@ -1028,7 +1223,7 @@ fn build_ui(app: &Application, opts: Command) {
         // drop off the front once the visible text passes this. Applies only to
         // the live transcript; the refined text shown after a session is never
         // truncated.
-        const HISTORY_CHARS: usize = 750;
+        const HISTORY_CHARS: usize = 520;
         let mut session_max_height: i32 = hud_session_max_height_reset();
 
         // Word colours are picked from a low-to-high confidence ramp. The stops
@@ -1109,6 +1304,7 @@ fn build_ui(app: &Application, opts: Command) {
                                 let listening = hud_markup_for_listening(&history_markup, &line_markup);
                                 live_text.set_markup(&listening);
                                 if !line_plain.trim().is_empty() {
+                                    write_noctalia_hud_state("listening", "Listening", &line_plain);
                                     live_text.set_visible(true);
                                     // The transcript is the panel. Drop the
                                     // "connected" / lock line once words arrive.
@@ -1142,6 +1338,7 @@ fn build_ui(app: &Application, opts: Command) {
                                         typing_session_id = Some(session_id);
                                         let asr_plain = to_type.replace('\n', " ").trim().to_string();
                                         if !asr_plain.is_empty() {
+                                            write_noctalia_hud_state("refining", "Refining", &asr_plain);
                                             let preview = hud_markup_for_result_preview(&line_markup);
                                             live_text.set_markup(&preview);
                                             live_text.set_visible(true);
@@ -1159,15 +1356,18 @@ fn build_ui(app: &Application, opts: Command) {
                                         {
                                             if let Some(id) = utterance_id {
                                                 crate::lesson::discard_flushed_audio(id);
+                                                crate::dataset::discard_flushed_audio(id);
                                             }
                                         }
                                     } else if let Some(id) = utterance_id {
                                         crate::lesson::discard_flushed_audio(id);
+                                        crate::dataset::discard_flushed_audio(id);
                                     }
                                 }
                                 "flush_done" => {
                                     if let Some(id) = utterance_id {
                                         crate::lesson::discard_flushed_audio(id);
+                                        crate::dataset::discard_flushed_audio(id);
                                     }
                                 }
                                 _ => {}
@@ -1176,6 +1376,7 @@ fn build_ui(app: &Application, opts: Command) {
                         Err(e) => {
                             if let Some(id) = utterance_id {
                                 crate::lesson::discard_flushed_audio(id);
+                                crate::dataset::discard_flushed_audio(id);
                             }
                             eprintln!("error: ignoring invalid model result data: {e}");
                         }
@@ -1190,23 +1391,23 @@ fn build_ui(app: &Application, opts: Command) {
                     typing_pending = false;
                     refined_hud_active = false;
                     typing_session_id = None;
-                    window.set_visible(false);
+                    hud_slide_out(&window, &revealer, &hide_gen);
                     window.queue_draw();
-                    live_text.set_markup("");
-                    live_text.set_visible(false);
-                    status_label.set_markup("");
-                    status_label.set_visible(false);
+                    // Keep the words on screen while the panel slides up; they
+                    // are cleared when the next session shows the HUD.
                     reset_hud_layout_height(&window, &mut session_max_height);
+                    write_noctalia_hud_state("idle", "", "");
                 }
                 UiAction::ShowWindow => {
                     session_id = session_id.wrapping_add(1);
                     refined_hud_active = false;
-                    // Just don't ask, this is not an oversight!
-                    // If the window is not toggled, on, off, on, it won't show the first time.
-                    // This is somehow related to hiding the window in connect_realize.
-                    window.set_visible(true);
-                    window.set_visible(false);
-                    window.set_visible(true);
+                    // The previous session's text was left in place so it could
+                    // slide away; start this one blank.
+                    live_text.set_markup("");
+                    live_text.set_visible(false);
+                    status_label.set_markup("");
+                    status_label.set_visible(false);
+                    hud_slide_in(&window, &revealer, &hide_gen, true);
                     window.queue_draw();
                     status_label.queue_draw();
                 }
@@ -1214,13 +1415,12 @@ fn build_ui(app: &Application, opts: Command) {
                     if !typing_pending {
                         // Nothing to type: dismiss the overlay here, since the
                         // typing task will never send HideWindow.
-                        window.set_visible(false);
+                        hud_slide_out(&window, &revealer, &hide_gen);
                         window.queue_draw();
-                        live_text.set_markup("");
-                        live_text.set_visible(false);
-                        status_label.set_markup("");
-                        status_label.set_visible(false);
+                        // Keep the words on screen while the panel slides up; they
+                        // are cleared when the next session shows the HUD.
                         reset_hud_layout_height(&window, &mut session_max_height);
+                        write_noctalia_hud_state("idle", "", "");
                     } else if let Some(reason) = reason {
                         status_label.set_markup(&format!(
                             "<span color='gray'>{}</span>",
@@ -1231,6 +1431,7 @@ fn build_ui(app: &Application, opts: Command) {
                     }
                 }
                 UiAction::Connecting => {
+                    write_noctalia_hud_state("connecting", "Connecting", "");
                     status_label.set_markup("<span color='yellow'></span> Connecting");
                     status_label.set_visible(true);
                     status_label.queue_draw();
@@ -1241,6 +1442,7 @@ fn build_ui(app: &Application, opts: Command) {
                     status_label.queue_draw();
                 }
                 UiAction::Connected => {
+                    write_noctalia_hud_state("listening", "Listening", "");
                     line_history.clear();
                     refined_hud_active = false;
                     typing_session_id = None;
@@ -1253,7 +1455,7 @@ fn build_ui(app: &Application, opts: Command) {
                         continue;
                     }
                     let msg = glib::markup_escape_text(&msg);
-                    window.set_visible(true);
+                    hud_slide_in(&window, &revealer, &hide_gen, false);
                     if status_message_on_live_text(refined_hud_active, typing_pending) {
                         live_text.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
                         live_text.set_visible(true);
@@ -1293,6 +1495,7 @@ fn build_ui(app: &Application, opts: Command) {
                     refined_hud_active = true;
                     let _ = asr_plain;
                     if !corrected.trim().is_empty() {
+                        write_noctalia_hud_state("refining", "Typed", &corrected);
                         live_text.set_visible(true);
                         bump_hud_layout_height_if_grown(
                             &window,
@@ -1699,8 +1902,38 @@ mod tests {
     }
 
     #[test]
-    fn hud_layout_caption_width_is_fifty_two_chars() {
-        assert_eq!(hud_caption_width_chars(), 52);
+    fn noctalia_animation_duration_follows_shell_animation() {
+        let cfg = "[shell]\nfont_family = \"OpenDyslexic3\"\n\n[shell.animation]\nenabled = true\nspeed = 0.7\n\n[shell.panel]\nborders = true\n";
+        assert_eq!(super::noctalia_animation_duration_ms(Some(cfg)), 229);
+        let off = "[shell.animation]\nenabled = false\nspeed = 0.7\n";
+        assert_eq!(super::noctalia_animation_duration_ms(Some(off)), 0);
+        assert_eq!(super::noctalia_animation_duration_ms(None), 220);
+        // Speed is clamped, and keys from other sections are ignored.
+        let fast = "[shell.animation]\nspeed = 10 # fast\n";
+        assert_eq!(super::noctalia_animation_duration_ms(Some(fast)), 80);
+        let other = "[shell]\nspeed = 0.1\nenabled = false\n";
+        assert_eq!(super::noctalia_animation_duration_ms(Some(other)), 160);
+    }
+
+    #[test]
+    fn noctalia_hud_state_json_clips_long_preview_and_collapses_whitespace() {
+        let short = super::noctalia_hud_state_json("listening", "Listening", "hello\n   world");
+        let v: serde_json::Value = serde_json::from_str(&short).unwrap();
+        assert_eq!(v["state"], "listening");
+        assert_eq!(v["label"], "Listening");
+        assert_eq!(v["preview"], "hello world");
+
+        let long_preview = "a".repeat(80);
+        let long = super::noctalia_hud_state_json("refining", "Refining", &long_preview);
+        let v: serde_json::Value = serde_json::from_str(&long).unwrap();
+        let preview = v["preview"].as_str().unwrap();
+        assert!(preview.starts_with('…'));
+        assert_eq!(preview.chars().count(), 65);
+    }
+
+    #[test]
+    fn hud_layout_caption_width_is_forty_four_chars() {
+        assert_eq!(hud_caption_width_chars(), 44);
     }
 
     #[test]
@@ -1810,7 +2043,7 @@ mod tests {
         use crate::keyboard::apply_local_dictation_repairs;
 
         let asr = "say EOS design";
-        let phrase_only = apply_local_dictation_repairs(&asr);
+        let phrase_only = apply_local_dictation_repairs(asr);
         assert_eq!(phrase_only, "say EOUS design");
         let session = "<span color=\"#aabbcc\">say</span> <span color=\"#aabbcc\">EOS</span> <span color=\"#aabbcc\">design</span>";
         let preview = hud_markup_for_result_preview(session);

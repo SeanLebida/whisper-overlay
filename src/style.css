@@ -2,10 +2,14 @@ window {
 	background-color: transparent;
 }
 
+.hud-revealer {
+	background-color: transparent;
+}
+
 .main-box {
-	border-radius: 0;
+	border-radius: 0 0 12px 12px;
 	background-color: alpha(#141624, 0.95);
-	padding: 8px 10px;
+	padding: 8px 14px 10px 14px;
 }
 
 .connection-status {

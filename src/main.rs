@@ -5,6 +5,7 @@ use tokio::runtime::Runtime;
 
 mod app;
 mod cli;
+mod dataset;
 mod hotkeys;
 mod keyboard;
 mod learning;
