@@ -225,8 +225,14 @@ fn read_noctalia_animation_duration_ms() -> u32 {
     noctalia_animation_duration_ms(text.as_deref())
 }
 
-const NOCTALIA_MIC_PANEL_FALLBACK_HEIGHT: i32 = 656;
-const NOCTALIA_ATTACHED_PANEL_GAP: i32 = 8;
+const NOCTALIA_MIC_PANEL_FALLBACK_HEIGHT: i32 = 702;
+// The audio panel starts at the bar's exclusive zone (34 logical px), which is
+// also where the HUD sits at margin 0. Measured on DP-2 (scale 1.5): panel
+// spans physical y 51..1102, so its bottom edge is 701.33 logical px below the
+// HUD origin, i.e. ~0.67px less than the configured height (702). Shifting up
+// by 1 logical px lands the HUD top flush against (at most 1px under) the
+// panel bottom instead of leaving the old +8 gap.
+const NOCTALIA_ATTACHED_PANEL_TOP_ADJUST: i32 = -1;
 
 fn noctalia_mic_panel_toml_path() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
@@ -304,10 +310,11 @@ pub(crate) fn attached_panel_open_on_hud_output(niri_layers_json: &str) -> bool 
 }
 
 /// Top layer-shell margin for the HUD: 0 normally (flush below the 34px bar),
-/// or pushed vertically below an open Noctalia attached panel.
+/// or pushed vertically so its top edge sits flush against the bottom edge of
+/// an open Noctalia attached panel.
 pub(crate) fn hud_top_margin_for_layers(niri_layers_json: &str, panel_height: i32) -> i32 {
     if attached_panel_open_on_hud_output(niri_layers_json) {
-        panel_height.max(0) + NOCTALIA_ATTACHED_PANEL_GAP
+        (panel_height + NOCTALIA_ATTACHED_PANEL_TOP_ADJUST).max(0)
     } else {
         0
     }
@@ -2089,10 +2096,10 @@ height = 34
 [[panel]]
 id = "panel"
 width = 420
-height = 656 # audio panel
+height = 702 # audio panel
 "#;
-        assert_eq!(super::parse_noctalia_panel_height(Some(toml)), 656);
-        assert_eq!(super::parse_noctalia_panel_height(None), 656);
+        assert_eq!(super::parse_noctalia_panel_height(Some(toml)), 702);
+        assert_eq!(super::parse_noctalia_panel_height(None), 702);
         let custom = "[[panel]]
 height = 520
 ";
@@ -2100,24 +2107,24 @@ height = 520
         let bogus = "[[panel]]
 height = 12
 ";
-        assert_eq!(super::parse_noctalia_panel_height(Some(bogus)), 656);
+        assert_eq!(super::parse_noctalia_panel_height(Some(bogus)), 702);
     }
 
     #[test]
     fn hud_top_margin_pushes_below_attached_panel_on_same_output_only() {
         let closed = r#"[{"namespace":"noctalia-bar-default","output":"DP-2"},{"namespace":"whisper-overlay","output":"DP-2"}]"#;
-        assert_eq!(super::hud_top_margin_for_layers(closed, 656), 0);
+        assert_eq!(super::hud_top_margin_for_layers(closed, 702), 0);
 
         let same_output = r#"[{"namespace":"whisper-overlay","output":"DP-2"},{"namespace":"noctalia-attached-panel","output":"DP-2"}]"#;
-        assert_eq!(super::hud_top_margin_for_layers(same_output, 656), 664);
+        assert_eq!(super::hud_top_margin_for_layers(same_output, 702), 701);
 
         let other_output = r#"[{"namespace":"whisper-overlay","output":"DP-2"},{"namespace":"noctalia-attached-panel","output":"DP-1"}]"#;
-        assert_eq!(super::hud_top_margin_for_layers(other_output, 656), 0);
+        assert_eq!(super::hud_top_margin_for_layers(other_output, 702), 0);
 
         let no_hud_yet = r#"[{"namespace":"noctalia-attached-panel","output":"DP-2"}]"#;
-        assert_eq!(super::hud_top_margin_for_layers(no_hud_yet, 656), 664);
+        assert_eq!(super::hud_top_margin_for_layers(no_hud_yet, 702), 701);
 
-        assert_eq!(super::hud_top_margin_for_layers("not json", 656), 0);
+        assert_eq!(super::hud_top_margin_for_layers("not json", 702), 0);
     }
 
     #[test]
