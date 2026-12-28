@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::codec::LengthDelimitedCodec;
 
@@ -225,6 +225,111 @@ fn read_noctalia_animation_duration_ms() -> u32 {
     noctalia_animation_duration_ms(text.as_deref())
 }
 
+const NOCTALIA_MIC_PANEL_FALLBACK_HEIGHT: i32 = 656;
+const NOCTALIA_ATTACHED_PANEL_GAP: i32 = 8;
+
+fn noctalia_mic_panel_toml_path() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            home.join(".local").join("share")
+        });
+    base.join("noctalia")
+        .join("plugins")
+        .join("mic-state")
+        .join("plugin.toml")
+}
+
+/// Read the `[[panel]]` height from Noctalia's mic-state `plugin.toml`.
+pub(crate) fn parse_noctalia_panel_height(toml: Option<&str>) -> i32 {
+    let Some(text) = toml else {
+        return NOCTALIA_MIC_PANEL_FALLBACK_HEIGHT;
+    };
+    let mut in_panel = false;
+    for raw in text.lines() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_panel = line == "[[panel]]";
+            continue;
+        }
+        if !in_panel {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "height" {
+            if let Ok(parsed) = value.trim().parse::<i32>() {
+                if (100..=2000).contains(&parsed) {
+                    return parsed;
+                }
+            }
+        }
+    }
+    NOCTALIA_MIC_PANEL_FALLBACK_HEIGHT
+}
+
+fn read_noctalia_mic_panel_height() -> i32 {
+    let text = std::fs::read_to_string(noctalia_mic_panel_toml_path()).ok();
+    parse_noctalia_panel_height(text.as_deref())
+}
+
+#[derive(Deserialize)]
+struct NiriLayerInfo {
+    namespace: String,
+    output: String,
+}
+
+/// True when a Noctalia attached panel is open on the same output as the HUD.
+pub(crate) fn attached_panel_open_on_hud_output(niri_layers_json: &str) -> bool {
+    let Ok(layers) = serde_json::from_str::<Vec<NiriLayerInfo>>(niri_layers_json) else {
+        return false;
+    };
+    let hud_output = layers
+        .iter()
+        .find(|l| l.namespace == "whisper-overlay")
+        .map(|l| l.output.as_str());
+    layers.iter().any(|l| {
+        l.namespace == "noctalia-attached-panel"
+            && hud_output.map_or(true, |out| l.output == out)
+    })
+}
+
+/// Top layer-shell margin for the HUD: 0 normally (flush below the 34px bar),
+/// or pushed vertically below an open Noctalia attached panel.
+pub(crate) fn hud_top_margin_for_layers(niri_layers_json: &str, panel_height: i32) -> i32 {
+    if attached_panel_open_on_hud_output(niri_layers_json) {
+        panel_height.max(0) + NOCTALIA_ATTACHED_PANEL_GAP
+    } else {
+        0
+    }
+}
+
+async fn query_hud_top_margin() -> i32 {
+    let output = tokio::process::Command::new("niri")
+        .args(["msg", "--json", "layers"])
+        .output()
+        .await;
+    let Ok(output) = output else {
+        return 0;
+    };
+    if !output.status.success() {
+        return 0;
+    }
+    let Ok(json) = std::str::from_utf8(&output.stdout) else {
+        return 0;
+    };
+    hud_top_margin_for_layers(json, read_noctalia_mic_panel_height())
+}
+
 /// Show the HUD and slide it down out of the top bar. Cancels any pending
 /// hide, so a new dictation started while the last one slides away stays up.
 fn hud_slide_in(
@@ -379,6 +484,8 @@ pub enum UiAction {
     StatusMessage(u64, String),
     /// Final ASR plain (trimmed, pre-Bonsai) and corrected text shown while typing.
     Refined(u64, String, String),
+    /// Update the layer-shell top margin (0 normally, pushed below an open Noctalia panel).
+    SetTopMargin(i32),
 }
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -1201,8 +1308,32 @@ fn build_ui(app: &Application, opts: Command) {
 
     spawn_virtual_keyboard(virtual_keyboard_receiver, ui_sender.clone()).expect("Failed to spawn virutal keyboard");
 
+    // Watch Noctalia attached-panel visibility while the HUD is shown so the
+    // dictation pill shifts cleanly underneath an open audio panel and slides
+    // back up when it closes.
+    let hud_visible = Arc::new(AtomicBool::new(false));
+    let hud_margin_wake = Arc::new(Notify::new());
+    runtime().spawn(glib::clone!(@strong hud_visible, @strong hud_margin_wake, @strong ui_sender => async move {
+        let mut last_margin: i32 = 0;
+        loop {
+            if !hud_visible.load(Ordering::Relaxed) {
+                hud_margin_wake.notified().await;
+                continue;
+            }
+            let margin = query_hud_top_margin().await;
+            if margin != last_margin {
+                last_margin = margin;
+                let _ = ui_sender.send(UiAction::SetTopMargin(margin)).await;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(180)) => {}
+                _ = hud_margin_wake.notified() => {}
+            }
+        }
+    }));
+
     // Ui updater
-    glib::spawn_future_local(glib::clone!(@strong window, @strong main_box, @strong live_text, @strong revealer, @strong hide_gen => async move {
+    glib::spawn_future_local(glib::clone!(@strong window, @strong main_box, @strong live_text, @strong revealer, @strong hide_gen, @strong hud_visible, @strong hud_margin_wake => async move {
         // Local patch: history used to expire after 6s, so a long dictation
         // scrolled away what had already been said. Keep every line of the
         // session instead and clear it when the next session connects.
@@ -1391,6 +1522,8 @@ fn build_ui(app: &Application, opts: Command) {
                     typing_pending = false;
                     refined_hud_active = false;
                     typing_session_id = None;
+                    hud_visible.store(false, Ordering::Relaxed);
+                    hud_margin_wake.notify_one();
                     hud_slide_out(&window, &revealer, &hide_gen);
                     window.queue_draw();
                     // Keep the words on screen while the panel slides up; they
@@ -1407,6 +1540,8 @@ fn build_ui(app: &Application, opts: Command) {
                     live_text.set_visible(false);
                     status_label.set_markup("");
                     status_label.set_visible(false);
+                    hud_visible.store(true, Ordering::Relaxed);
+                    hud_margin_wake.notify_one();
                     hud_slide_in(&window, &revealer, &hide_gen, true);
                     window.queue_draw();
                     status_label.queue_draw();
@@ -1415,6 +1550,8 @@ fn build_ui(app: &Application, opts: Command) {
                     if !typing_pending {
                         // Nothing to type: dismiss the overlay here, since the
                         // typing task will never send HideWindow.
+                        hud_visible.store(false, Ordering::Relaxed);
+                        hud_margin_wake.notify_one();
                         hud_slide_out(&window, &revealer, &hide_gen);
                         window.queue_draw();
                         // Keep the words on screen while the panel slides up; they
@@ -1455,6 +1592,8 @@ fn build_ui(app: &Application, opts: Command) {
                         continue;
                     }
                     let msg = glib::markup_escape_text(&msg);
+                    hud_visible.store(true, Ordering::Relaxed);
+                    hud_margin_wake.notify_one();
                     hud_slide_in(&window, &revealer, &hide_gen, false);
                     if status_message_on_live_text(refined_hud_active, typing_pending) {
                         live_text.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
@@ -1507,6 +1646,10 @@ fn build_ui(app: &Application, opts: Command) {
 
                     status_label.set_markup("");
                     status_label.set_visible(false);
+                }
+                UiAction::SetTopMargin(margin) => {
+                    window.set_margin(gtk_layer_shell::Edge::Top, margin);
+                    window.queue_draw();
                 }
             }
         }
@@ -1934,6 +2077,47 @@ mod tests {
     #[test]
     fn hud_layout_caption_width_is_forty_four_chars() {
         assert_eq!(hud_caption_width_chars(), 44);
+    }
+
+    #[test]
+    fn noctalia_panel_height_reads_panel_table_with_fallback() {
+        let toml = r#"
+id = "vic/mic-state"
+[[widget]]
+id = "widget"
+height = 34
+[[panel]]
+id = "panel"
+width = 420
+height = 656 # audio panel
+"#;
+        assert_eq!(super::parse_noctalia_panel_height(Some(toml)), 656);
+        assert_eq!(super::parse_noctalia_panel_height(None), 656);
+        let custom = "[[panel]]
+height = 520
+";
+        assert_eq!(super::parse_noctalia_panel_height(Some(custom)), 520);
+        let bogus = "[[panel]]
+height = 12
+";
+        assert_eq!(super::parse_noctalia_panel_height(Some(bogus)), 656);
+    }
+
+    #[test]
+    fn hud_top_margin_pushes_below_attached_panel_on_same_output_only() {
+        let closed = r#"[{"namespace":"noctalia-bar-default","output":"DP-2"},{"namespace":"whisper-overlay","output":"DP-2"}]"#;
+        assert_eq!(super::hud_top_margin_for_layers(closed, 656), 0);
+
+        let same_output = r#"[{"namespace":"whisper-overlay","output":"DP-2"},{"namespace":"noctalia-attached-panel","output":"DP-2"}]"#;
+        assert_eq!(super::hud_top_margin_for_layers(same_output, 656), 664);
+
+        let other_output = r#"[{"namespace":"whisper-overlay","output":"DP-2"},{"namespace":"noctalia-attached-panel","output":"DP-1"}]"#;
+        assert_eq!(super::hud_top_margin_for_layers(other_output, 656), 0);
+
+        let no_hud_yet = r#"[{"namespace":"noctalia-attached-panel","output":"DP-2"}]"#;
+        assert_eq!(super::hud_top_margin_for_layers(no_hud_yet, 656), 664);
+
+        assert_eq!(super::hud_top_margin_for_layers("not json", 656), 0);
     }
 
     #[test]

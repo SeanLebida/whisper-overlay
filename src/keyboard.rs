@@ -1402,14 +1402,91 @@ fn settle_after_typing(chars: usize) {
     std::thread::sleep(Duration::from_millis(millis));
 }
 
-/// Push the dictation into cliphist so it shows up in the Mod+V history.
+/// Push the dictation into Noctalia's Mod+V clipboard history (and cliphist).
 ///
-/// `cliphist store` writes straight to its database, so the live clipboard is
-/// left alone -- nothing the user copied gets clobbered by dictating.
+/// Noctalia v5 backs Mod+V with its own encrypted store populated from Wayland
+/// clipboard selections and `noctalia msg clipboard-copy`, so `cliphist store`
+/// alone never reaches Mod+V.
 fn store_in_clipboard_history(text: &str) {
+    store_in_clipboard_history_with(
+        text,
+        run_noctalia_clipboard_copy,
+        run_wl_copy_stdin,
+        run_cliphist_store,
+    );
+}
+
+fn store_in_clipboard_history_with<FNoctalia, FWlCopy, FCliphist>(
+    text: &str,
+    mut noctalia_copy: FNoctalia,
+    mut wl_copy_fallback: FWlCopy,
+    mut cliphist_store: FCliphist,
+) where
+    FNoctalia: FnMut(&str) -> bool,
+    FWlCopy: FnMut(&str) -> bool,
+    FCliphist: FnMut(&str),
+{
+    if text.trim().is_empty() {
+        return;
+    }
+    if !noctalia_copy(text) {
+        let _ = wl_copy_fallback(text);
+    }
+    cliphist_store(text);
+}
+
+fn run_noctalia_clipboard_copy(text: &str) -> bool {
+    match Command::new("noctalia")
+        .args(["msg", "clipboard-copy", text])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            eprintln!("noctalia msg clipboard-copy exited with {status}");
+            false
+        }
+        Err(e) => {
+            eprintln!("could not invoke noctalia msg clipboard-copy: {e}");
+            false
+        }
+    }
+}
+
+fn run_wl_copy_stdin(text: &str) -> bool {
+    let result = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            child
+                .stdin
+                .take()
+                .expect("stdin was piped")
+                .write_all(text.as_bytes())?;
+            child.wait()
+        });
+    match result {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            eprintln!("wl-copy exited with {status}");
+            false
+        }
+        Err(e) => {
+            eprintln!("could not copy dictation via wl-copy: {e}");
+            false
+        }
+    }
+}
+
+fn run_cliphist_store(text: &str) {
     let result = Command::new("cliphist")
         .arg("store")
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .and_then(|mut child| {
             child
@@ -1420,7 +1497,7 @@ fn store_in_clipboard_history(text: &str) {
             child.wait()
         });
     if let Err(e) = result {
-        eprintln!("could not add dictation to clipboard history: {e}");
+        eprintln!("could not add dictation to cliphist: {e}");
     }
 }
 
@@ -2110,5 +2187,51 @@ mod tests {
         );
 
         assert_eq!(super::parse_local_llm_http_response(b"truncated"), Ok(None));
+    }
+
+    #[test]
+    fn store_in_clipboard_history_skips_blank_and_uses_noctalia_with_wl_copy_fallback() {
+        let calls = std::cell::RefCell::new(Vec::<(&str, String)>::new());
+        super::store_in_clipboard_history_with(
+            "   
+	  ",
+            |t| { calls.borrow_mut().push(("noctalia", t.to_string())); true },
+            |t| { calls.borrow_mut().push(("wl-copy", t.to_string())); true },
+            |t| { calls.borrow_mut().push(("cliphist", t.to_string())); },
+        );
+        assert!(calls.borrow().is_empty());
+
+        super::store_in_clipboard_history_with(
+            "-hello
+world",
+            |t| { calls.borrow_mut().push(("noctalia", t.to_string())); true },
+            |t| { calls.borrow_mut().push(("wl-copy", t.to_string())); true },
+            |t| { calls.borrow_mut().push(("cliphist", t.to_string())); },
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                ("noctalia", "-hello
+world".to_string()),
+                ("cliphist", "-hello
+world".to_string()),
+            ]
+        );
+
+        calls.borrow_mut().clear();
+        super::store_in_clipboard_history_with(
+            "fallback text",
+            |t| { calls.borrow_mut().push(("noctalia", t.to_string())); false },
+            |t| { calls.borrow_mut().push(("wl-copy", t.to_string())); true },
+            |t| { calls.borrow_mut().push(("cliphist", t.to_string())); },
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                ("noctalia", "fallback text".to_string()),
+                ("wl-copy", "fallback text".to_string()),
+                ("cliphist", "fallback text".to_string()),
+            ]
+        );
     }
 }
