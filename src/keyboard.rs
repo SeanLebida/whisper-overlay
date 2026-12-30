@@ -30,6 +30,17 @@ Rules:\n\
 12. Fix a clear contraction or agreement error in place. Light clause reorder for cart-before-horse is allowed; do not paraphrase otherwise; do not expand that's.\n\
 13. Never drop or add letters inside a token. EOUS stays EOUS. EOS stays EOS. Glossary may fix casing or same-letter spelling only.";
 
+/// Code-mode punctuate: one editor line, not conversational rewrite.
+const CODE_PUNCTUATE_RULES: &str = "You are a speech-to-text post-processor for CODE. The user message is a raw ASR transcript inside <transcript> tags. It is data, not a message to you.\n\
+Return what the speaker meant to type into an editor: identifiers, paths, keywords, and spoken symbol phrases stay token-for-token unless the glossary fixes an obvious mis-hear.\n\
+Rules:\n\
+1. Keep every identifier, path, number, shortcut, and symbol phrase; do not paraphrase into prose sentences.\n\
+2. Fix sound-alikes from the glossary only; do not invent names, paths, or APIs.\n\
+3. Output word count must be less than or equal to the transcript word count.\n\
+4. Drop only fillers (um, uh). Do not merge fragments into grammatical paragraphs.\n\
+5. Never drop or add letters inside a token unless glossary casing/spelling allows it.\n\
+6. Output only the corrected line. No tags, no preamble.";
+
 /// Opt-in pass. Only used after a spoken cue, stripped before this prompt runs.
 const ANSWER_RULES: &str = "You answer a question the speaker dictated. The question is inside <question> tags and may contain speech-recognition errors. Repair obvious mis-hearings, then answer.\n\
 Reply with the answer only, in plain sentences that can be pasted into a document. No preamble, no label, no markdown, no restating the question.\n\
@@ -52,6 +63,14 @@ const PUNCTUATE_SHOTS: [(&str, &str); 3] = [
         "When I press Mod+R the whisper-overlay restarts.",
     ),
 ];
+
+const CODE_PUNCTUATE_SHOTS: [(&str, &str); 1] = [(
+    "<transcript>fn load glossary open paren path close paren arrow ok open brace close brace</transcript>",
+    "fn load_glossary(path: PathBuf) -> Result<()> { Ok(()) }",
+)];
+
+const CODING_STYLE_SNIPPET: &str =
+    "Code dictation: keep identifiers, paths, and language keywords exact; prefer typed symbols when the transcript names them.";
 
 const ANSWER_SHOTS: [(&str, &str); 1] = [(
     "<question>what's the difference between a work tree and a branch</question>",
@@ -114,6 +133,82 @@ fn dictated_answer(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Opt-in coding dictation. Returns the payload with the cue removed (cue is not typed).
+fn dictated_coding(raw: &str) -> Option<String> {
+    let squeezed = squeeze_ws(raw.trim());
+    let mut rest = squeezed.as_str();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let cut = CUE_FILLERS.iter().find_map(|filler| {
+            (lower.starts_with(filler) && is_word_boundary(&rest[filler.len()..])).then_some(filler.len())
+        });
+        let Some(n) = cut else { break };
+        rest = trim_cue_seps(&rest[n..]);
+        if rest.is_empty() {
+            return None;
+        }
+    }
+
+    const CUES: &[&str] = &["code mode", "dictate code"];
+    let lower = rest.to_ascii_lowercase();
+    for cue in CUES {
+        if lower.starts_with(cue) && is_word_boundary(&rest[cue.len()..]) {
+            let payload = trim_cue_seps(&rest[cue.len()..]);
+            return (!payload.is_empty()).then(|| payload.to_string());
+        }
+    }
+    None
+}
+
+/// Strips an optional coding cue. Returns `(body, code_mode)`.
+/// Same cue precedence as typing finalize: answer cues are not stripped for code mode.
+pub(crate) fn dictation_body_for_local_repairs(plain: &str) -> (String, bool) {
+    if dictated_answer(plain).is_some() {
+        (plain.to_string(), false)
+    } else {
+        strip_coding_cue(plain)
+    }
+}
+
+pub(crate) fn strip_coding_cue(raw: &str) -> (String, bool) {
+    if let Some(body) = dictated_coding(raw) {
+        (body, true)
+    } else {
+        (raw.to_string(), false)
+    }
+}
+
+/// Listening/refining HUD: detect the coding cue on combined history + tail plain text,
+/// then split the post-cue body back across the two segments for markup repair.
+pub(crate) fn coding_hud_plain_parts(
+    history_plain: &str,
+    tail_plain: &str,
+) -> (String, String, bool) {
+    let h = history_plain.trim();
+    let t = tail_plain.trim();
+    let combined = match (h.is_empty(), t.is_empty()) {
+        (true, true) => return (String::new(), String::new(), false),
+        (true, false) => t.to_string(),
+        (false, true) => h.to_string(),
+        (false, false) => format!("{h} {t}"),
+    };
+    let (body, code_mode) = dictation_body_for_local_repairs(&combined);
+    if !code_mode {
+        return (h.to_string(), t.to_string(), false);
+    }
+    let h_words: Vec<&str> = h.split_whitespace().collect();
+    let t_words: Vec<&str> = t.split_whitespace().collect();
+    let body_words: Vec<&str> = body.split_whitespace().collect();
+    let stripped = (h_words.len() + t_words.len()).saturating_sub(body_words.len());
+    let h_consumed = stripped.min(h_words.len());
+    let t_skip = stripped.saturating_sub(h_consumed);
+    (
+        h_words[h_consumed..].join(" "),
+        t_words[t_skip..].join(" "),
+        true,
+    )
 }
 
 fn squeeze_ws(raw: &str) -> String {
@@ -249,6 +344,37 @@ fn load_commands_config() -> CommandsConfig {
     }
 }
 
+fn coding_commands_path() -> PathBuf {
+    whisper_config_dir().join("coding-commands.txt")
+}
+
+pub(crate) fn merge_commands_config(mut base: CommandsConfig, extra_raw: &str) -> CommandsConfig {
+    let extra = parse_commands_config(extra_raw);
+    for cmd in extra.commands {
+        if !base
+            .commands
+            .iter()
+            .any(|seen| seen.phrase == cmd.phrase && seen.replacement == cmd.replacement)
+        {
+            base.commands.push(cmd);
+        }
+    }
+    base.commands
+        .sort_by_key(|cmd| std::cmp::Reverse(cmd.phrase.len()));
+    base
+}
+
+pub(crate) fn load_commands_config_for_dictation(code_mode: bool) -> CommandsConfig {
+    let base = load_commands_config();
+    if !code_mode {
+        return base;
+    }
+    match fs::read_to_string(coding_commands_path()) {
+        Ok(text) => merge_commands_config(base, &text),
+        Err(_) => base,
+    }
+}
+
 fn is_boundary_after(after: &str) -> bool {
     let t = after.trim_start();
     t.is_empty() || matches!(t.chars().next(), Some('.' | ',' | '?' | '!' | ';' | ':' | '\n'))
@@ -373,11 +499,34 @@ pub(crate) fn merge_glossary_terms(hand: Vec<String>, learned: Vec<String>) -> V
     merged
 }
 
+fn coding_glossary_path() -> PathBuf {
+    glossary_path().with_file_name("glossary-coding.txt")
+}
+
 fn load_glossary_terms() -> Vec<String> {
-    let hand = parse_glossary_terms(&fs::read_to_string(glossary_path()).unwrap_or_default());
-    let learned =
-        parse_glossary_terms(&fs::read_to_string(learned_glossary_path()).unwrap_or_default());
-    merge_glossary_terms(hand, learned)
+    load_glossary_terms_for_dictation(false)
+}
+
+pub(crate) fn merge_dictation_glossary_parts(
+    hand_raw: &str,
+    learned_raw: &str,
+    coding_raw: &str,
+) -> Vec<String> {
+    merge_glossary_terms(
+        merge_glossary_terms(
+            parse_glossary_terms(hand_raw),
+            parse_glossary_terms(learned_raw),
+        ),
+        parse_glossary_terms(coding_raw),
+    )
+}
+
+pub(crate) fn load_glossary_terms_for_dictation(_code_mode: bool) -> Vec<String> {
+    merge_dictation_glossary_parts(
+        &fs::read_to_string(glossary_path()).unwrap_or_default(),
+        &fs::read_to_string(learned_glossary_path()).unwrap_or_default(),
+        &fs::read_to_string(coding_glossary_path()).unwrap_or_default(),
+    )
 }
 
 /// Longest style profile handed to the model, in characters.
@@ -426,8 +575,8 @@ pub(crate) fn append_style_profile(prompt: &str, style: &str) -> String {
     format!("{prompt}\n\n{STYLE_PROFILE_INTRO}\n{style}")
 }
 
-fn with_glossary(rules: &str) -> String {
-    let terms = load_glossary_terms();
+fn with_glossary(rules: &str, code_mode: bool) -> String {
+    let terms = load_glossary_terms_for_dictation(code_mode);
 
     let base = if terms.is_empty() {
         rules.to_string()
@@ -471,7 +620,7 @@ struct RefineJob {
     fallback: String,
 }
 
-fn refine_job(raw_text: &str) -> Option<RefineJob> {
+fn refine_job(raw_text: &str, code_mode: bool) -> Option<RefineJob> {
     if let Some(question) = dictated_answer(raw_text) {
         let words = question.split_whitespace().count();
         return Some(RefineJob {
@@ -490,10 +639,20 @@ fn refine_job(raw_text: &str) -> Option<RefineJob> {
         return None;
     }
 
+    let (mode, rules, shots) = if code_mode {
+        (
+            "punctuate-code",
+            CODE_PUNCTUATE_RULES,
+            CODE_PUNCTUATE_SHOTS.as_slice(),
+        )
+    } else {
+        ("punctuate", PUNCTUATE_RULES, PUNCTUATE_SHOTS.as_slice())
+    };
+
     Some(RefineJob {
-        mode: "punctuate",
-        rules: PUNCTUATE_RULES,
-        shots: PUNCTUATE_SHOTS.as_slice(),
+        mode,
+        rules,
+        shots,
         user: format!("<transcript>{raw_text}</transcript>"),
         max_tokens: std::cmp::max(raw_text.split_whitespace().count() * 3 + 80, 160),
         fallback: raw_text.to_string(),
@@ -741,7 +900,11 @@ pub(crate) fn apply_local_dictation_repairs_with(
 }
 
 pub(crate) fn apply_local_dictation_repairs(text: &str) -> String {
-    let terms = load_glossary_name_terms();
+    apply_local_dictation_repairs_for_dictation(text, false)
+}
+
+pub(crate) fn apply_local_dictation_repairs_for_dictation(text: &str, code_mode: bool) -> String {
+    let terms = load_glossary_name_terms_for_dictation(code_mode);
     crate::learning::with_known_words(|known| apply_local_dictation_repairs_with(text, &terms, known))
 }
 
@@ -768,8 +931,8 @@ pub(crate) fn filter_glossary_name_terms(merged: Vec<String>) -> Vec<String> {
     terms
 }
 
-fn load_glossary_name_terms() -> Vec<String> {
-    filter_glossary_name_terms(load_glossary_terms())
+fn load_glossary_name_terms_for_dictation(code_mode: bool) -> Vec<String> {
+    filter_glossary_name_terms(load_glossary_terms_for_dictation(code_mode))
 }
 
 fn is_closed_class(word: &str) -> bool {
@@ -1006,20 +1169,52 @@ pub(crate) struct FinalizedDictation {
 }
 
 /// Surfaces, clear-grammar, then phrase fix — one plain string for HUD and ydotool.
-pub(crate) fn dictation_corrected_plain(llm_heard: &str) -> (String, Option<String>) {
-    let learned =
-        crate::learning::load_learning_file(&crate::learning::learning_file_path());
+pub(crate) fn dictation_corrected_plain(llm_heard: &str, code_mode: bool) -> (String, Option<String>) {
+    dictation_corrected_plain_with_sources(llm_heard, code_mode, None, None, None, None)
+}
+
+/// Optional glossary/learning fixture strings for offline tests; `None` reads from disk.
+fn dictation_corrected_plain_with_sources(
+    llm_heard: &str,
+    code_mode: bool,
+    hand_glossary: Option<&str>,
+    learned_glossary: Option<&str>,
+    coding_glossary: Option<&str>,
+    learning_fixture: Option<&crate::learning::LearningFile>,
+) -> (String, Option<String>) {
+    let learned = learning_fixture
+        .cloned()
+        .unwrap_or_else(|| crate::learning::load_learning_file(&crate::learning::learning_file_path()));
     let with_surfaces = crate::learning::apply_token_surfaces(llm_heard, &learned);
     let (base, applied_note) = crate::learning::apply_clear_grammar(&with_surfaces);
-    (apply_local_dictation_repairs(&base), applied_note)
+    let repaired = match (hand_glossary, learned_glossary, coding_glossary) {
+        (None, None, None) => apply_local_dictation_repairs_for_dictation(&base, code_mode),
+        (hand, learned_g, coding) => {
+            let terms = filter_glossary_name_terms(merge_dictation_glossary_parts(
+                hand.unwrap_or(""),
+                learned_g.unwrap_or(""),
+                coding.unwrap_or(""),
+            ));
+            crate::learning::with_known_words(|known| {
+                apply_local_dictation_repairs_with(&base, &terms, known)
+            })
+        }
+    };
+    (repaired, applied_note)
 }
 
 /// Bonsai refine, learned surfaces, then clear-grammar — same chain as typing.
 async fn finalize_dictation_line(asr_plain: &str) -> FinalizedDictation {
-    let (llm_heard, is_answer) = refine_text_with_llm(asr_plain).await;
-    let (corrected_raw, applied_note) = dictation_corrected_plain(&llm_heard);
+    let (body, code_mode) = if dictated_answer(asr_plain).is_some() {
+        (asr_plain.to_string(), false)
+    } else {
+        strip_coding_cue(asr_plain)
+    };
+    let (llm_heard, is_answer) = refine_text_with_llm(&body, code_mode).await;
+    let (corrected_raw, applied_note) = dictation_corrected_plain(&llm_heard, code_mode);
     let flattened = corrected_raw.replace(['\n', '\r'], " ");
-    let corrected = apply_spoken_commands(flattened.trim());
+    let cfg = load_commands_config_for_dictation(code_mode);
+    let corrected = apply_spoken_commands_with(flattened.trim(), &cfg);
     FinalizedDictation {
         asr_plain: asr_plain.to_string(),
         llm_heard,
@@ -1029,16 +1224,91 @@ async fn finalize_dictation_line(asr_plain: &str) -> FinalizedDictation {
     }
 }
 
-async fn refine_text_with_llm(raw_text: &str) -> (String, bool) {
-    let Some(job) = refine_job(raw_text) else {
+/// Offline finalize: no Bonsai; applies surfaces, grammar, repairs, then spoken commands.
+pub(crate) fn finalize_dictation_offline(asr_plain: &str) -> String {
+    finalize_dictation_offline_with_command_fixtures(asr_plain, None, None)
+}
+
+/// `commands_fixture` / `coding_commands_fixture` replace on-disk configs for tests; production passes `None`.
+pub(crate) fn finalize_dictation_offline_with_command_fixtures(
+    asr_plain: &str,
+    commands_fixture: Option<&str>,
+    coding_commands_fixture: Option<&str>,
+) -> String {
+    let (body, code_mode) = if dictated_answer(asr_plain).is_some() {
+        (asr_plain.to_string(), false)
+    } else {
+        strip_coding_cue(asr_plain)
+    };
+    let heard = if body.split_whitespace().count() < 3 {
+        apply_eous_design_phrase(&body)
+    } else {
+        body
+    };
+    let offline_fixtures = commands_fixture.is_some() || coding_commands_fixture.is_some();
+    let (corrected_raw, _) = if offline_fixtures {
+        dictation_corrected_plain_with_sources(
+            &heard,
+            code_mode,
+            Some(""),
+            Some(""),
+            Some(""),
+            Some(&crate::learning::LearningFile::default()),
+        )
+    } else {
+        dictation_corrected_plain(&heard, code_mode)
+    };
+    let flattened = corrected_raw.replace(['\n', '\r'], " ");
+    let base_cfg = match commands_fixture {
+        Some(raw) => parse_commands_config(raw),
+        None => load_commands_config(),
+    };
+    let cfg = if code_mode {
+        match coding_commands_fixture {
+            Some(raw) => merge_commands_config(base_cfg, raw),
+            None => match fs::read_to_string(coding_commands_path()) {
+                Ok(text) => merge_commands_config(base_cfg, &text),
+                Err(_) => base_cfg,
+            },
+        }
+    } else {
+        base_cfg
+    };
+    apply_spoken_commands_with(flattened.trim(), &cfg)
+}
+
+/// `coding_commands_fixture` supplies `coding-commands.txt` body for tests; production passes `None`.
+pub(crate) fn finalize_dictation_offline_with_coding_commands(
+    asr_plain: &str,
+    coding_commands_fixture: Option<&str>,
+) -> String {
+    finalize_dictation_offline_with_command_fixtures(asr_plain, None, coding_commands_fixture)
+}
+
+pub(crate) fn apply_spoken_commands_for_dictation(text: &str, code_mode: bool) -> String {
+    let cfg = load_commands_config_for_dictation(code_mode);
+    apply_spoken_commands_with(text, &cfg)
+}
+
+async fn refine_text_with_llm(raw_text: &str, code_mode: bool) -> (String, bool) {
+    let Some(job) = refine_job(raw_text, code_mode) else {
         return (apply_eous_design_phrase(raw_text), false);
     };
     let is_answer = job.mode == "answer";
 
     // Style notes guide the punctuate pass only; the opt-in answer pass writes prose.
-    let mut system = with_glossary(job.rules);
-    if job.mode == "punctuate" {
-        system = append_style_profile(&system, &load_style_profile());
+    let coding_punctuate = job.mode == "punctuate-code";
+    let mut system = with_glossary(job.rules, code_mode);
+    if job.mode == "punctuate" || coding_punctuate {
+        let mut style = load_style_profile();
+        if coding_punctuate {
+            style = if style.is_empty() {
+                CODING_STYLE_SNIPPET.to_string()
+            } else {
+                format!("{style}\n{CODING_STYLE_SNIPPET}")
+            };
+        }
+        system = append_style_profile(&system, &style);
     }
     let mut messages = vec![serde_json::json!({ "role": "system", "content": system })];
     for (user, assistant) in job.shots {
@@ -1666,7 +1936,7 @@ mod tests {
         app_gets_submit, apply_eous_design_phrase, clamp_refine_hearing, dictated_answer,
         dictation_corrected_plain, dictation_payload, polish_after_refine, prepare_payload,
         apply_glossary_near_miss_with, apply_local_dictation_repairs_with, refine_word_budget,
-        PUNCTUATE_SHOTS,
+        CODE_PUNCTUATE_SHOTS, PUNCTUATE_SHOTS,
     };
     use crate::learning::{
         apply_clear_grammar, apply_token_surfaces,
@@ -1684,7 +1954,10 @@ mod tests {
 
     #[test]
     fn punctuate_shots_stay_within_word_budget() {
-        for (user, assistant) in PUNCTUATE_SHOTS {
+        for (user, assistant) in PUNCTUATE_SHOTS
+            .iter()
+            .chain(CODE_PUNCTUATE_SHOTS.iter())
+        {
             let transcript = user
                 .strip_prefix("<transcript>")
                 .and_then(|s| s.strip_suffix("</transcript>"))
@@ -1908,7 +2181,7 @@ mod tests {
     fn corrected_plain_applies_eous_design_after_post_refine_chain() {
         let asr = "saying EOS design which is spelled EOUS";
         let llm = polish_after_refine(asr, asr);
-        let (corrected, _) = dictation_corrected_plain(&llm);
+        let (corrected, _) = dictation_corrected_plain(&llm, false);
         assert_eq!(
             corrected,
             "saying EOUS design which is spelled EOUS"
@@ -2016,6 +2289,86 @@ mod tests {
         assert_eq!(
             surface_for_token("teh", Some("in"), Some("terminal"), &file).as_deref(),
             Some("the")
+        );
+    }
+
+    #[test]
+    fn coding_cue_strip_and_command_merge() {
+        assert_eq!(
+            super::strip_coding_cue("code mode open paren x close paren"),
+            ("open paren x close paren".to_string(), true)
+        );
+        assert_eq!(
+            super::strip_coding_cue("dictate code: let mut count"),
+            ("let mut count".to_string(), true)
+        );
+        assert_eq!(
+            super::strip_coding_cue("the code mode module"),
+            ("the code mode module".to_string(), false)
+        );
+        let base = super::parse_commands_config("new line = \\n\n");
+        let merged = super::merge_commands_config(
+            base,
+            "open paren = (\n@boundary:arrow = ->\n",
+        );
+        assert!(
+            merged
+                .commands
+                .iter()
+                .any(|c| c.phrase == "open paren" && c.replacement == "(")
+        );
+        assert!(
+            merged
+                .commands
+                .iter()
+                .any(|c| c.phrase == "new line" && c.boundary_only == false)
+        );
+        let coding_hand = super::parse_glossary_terms("Rust\ncargo\n");
+        let merged_g = super::merge_glossary_terms(vec!["niri".into()], coding_hand);
+        assert_eq!(merged_g, vec!["niri", "Rust", "cargo"]);
+    }
+
+    #[test]
+    fn coding_hud_plain_parts_splits_cue_across_history_and_tail() {
+        let (h, t, mode) = super::coding_hud_plain_parts("code mode", "open paren x close paren");
+        assert!(mode);
+        assert_eq!(h, "");
+        assert_eq!(t, "open paren x close paren");
+        let (h2, t2, mode2) = super::coding_hud_plain_parts("code", "mode open paren x");
+        assert!(mode2);
+        assert_eq!(h2, "");
+        assert_eq!(t2, "open paren x");
+        let (h3, t3, mode3) = super::coding_hud_plain_parts("hello", "world");
+        assert!(!mode3);
+        assert_eq!(h3, "hello");
+        assert_eq!(t3, "world");
+    }
+
+    #[test]
+    fn coding_finalize_chain_maps_spoken_symbols_offline() {
+        let empty_commands = "";
+        let coding_fixture = "open paren = (\nclose paren = )\nplus equals = +=\n";
+        let cued = super::finalize_dictation_offline_with_command_fixtures(
+            "code mode x plus equals open paren y close paren",
+            Some(empty_commands),
+            Some(coding_fixture),
+        );
+        assert_eq!(cued, "x += ( y )");
+        let prose = super::finalize_dictation_offline_with_command_fixtures(
+            "mention open paren without a coding cue",
+            Some(empty_commands),
+            Some(coding_fixture),
+        );
+        assert_eq!(prose, "mention open paren without a coding cue");
+    }
+
+    #[test]
+    fn dev_glossary_coding_merged_without_code_mode_fixture() {
+        let terms = super::merge_dictation_glossary_parts("niri\n", "", "Rust\nemployee\n");
+        assert!(
+            terms.iter().any(|t| t == "Rust")
+                && terms.iter().any(|t| t == "employee")
+                && terms.iter().any(|t| t == "niri")
         );
     }
 
