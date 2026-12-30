@@ -26,7 +26,11 @@ use tokio_util::codec::LengthDelimitedCodec;
 
 use crate::cli::{Command, ConnectionOpts};
 use crate::hotkeys::HotkeyEvent;
-use crate::keyboard::{apply_local_dictation_repairs, spawn_virtual_keyboard};
+use crate::keyboard::{
+    apply_local_dictation_repairs, apply_local_dictation_repairs_for_dictation,
+    apply_spoken_commands_for_dictation, coding_hud_plain_parts, dictation_body_for_local_repairs,
+    spawn_virtual_keyboard,
+};
 use crate::runtime;
 use crate::util::{recv_message, send_audio_data, send_message};
 
@@ -423,14 +427,54 @@ fn hud_markup_with_local_dictation_fixes(markup: &str) -> String {
     }
     let orig_words = extract_colored_words(trimmed);
     let plain = hud_plain_from_markup(trimmed);
-    let corrected = apply_local_dictation_repairs(&plain);
+    let (body, code_mode) = dictation_body_for_local_repairs(&plain);
+    let mut corrected = apply_local_dictation_repairs_for_dictation(&body, code_mode);
+    if code_mode {
+        corrected = apply_spoken_commands_for_dictation(&corrected, true);
+    }
     hud_markup_for_corrected(&corrected, &orig_words)
+}
+
+fn hud_markup_with_local_dictation_fixes_for_plain_body(
+    markup: &str,
+    plain_body: &str,
+    code_mode: bool,
+) -> String {
+    let trimmed = markup.trim();
+    if trimmed.is_empty() || plain_body.trim().is_empty() {
+        return String::new();
+    }
+    let orig_words = extract_colored_words(trimmed);
+    let mut corrected = apply_local_dictation_repairs_for_dictation(plain_body.trim(), code_mode);
+    if code_mode {
+        corrected = apply_spoken_commands_for_dictation(&corrected, true);
+    }
+    hud_markup_for_corrected(&corrected, &orig_words)
+}
+
+fn hud_markup_pair_with_local_dictation_fixes(
+    history_markup: &str,
+    tail_markup: &str,
+) -> (String, String) {
+    let plain_h = hud_plain_from_markup(history_markup.trim());
+    let plain_l = hud_plain_from_markup(tail_markup.trim());
+    let (h_body, l_body, code_mode) = coding_hud_plain_parts(&plain_h, &plain_l);
+    if code_mode {
+        (
+            hud_markup_with_local_dictation_fixes_for_plain_body(history_markup, &h_body, true),
+            hud_markup_with_local_dictation_fixes_for_plain_body(tail_markup, &l_body, true),
+        )
+    } else {
+        (
+            hud_markup_with_local_dictation_fixes(history_markup),
+            hud_markup_with_local_dictation_fixes(tail_markup),
+        )
+    }
 }
 
 /// Held-key partials: committed history normal, in-flight tail dimmed; cue is markup-only (never typed).
 pub(crate) fn hud_markup_for_listening(history_markup: &str, live_markup: &str) -> String {
-    let history = hud_markup_with_local_dictation_fixes(history_markup);
-    let live = hud_markup_with_local_dictation_fixes(live_markup);
+    let (history, live) = hud_markup_pair_with_local_dictation_fixes(history_markup, live_markup);
     let mut out = String::new();
     if !history.is_empty() {
         out.push_str(&history);
@@ -454,8 +498,8 @@ pub(crate) fn hud_markup_for_result_preview(result_markup: &str) -> String {
 
 /// After `result`, before Bonsai: dim preview with fast phrase/glossary fixes — not full `dictation_corrected_plain`.
 pub(crate) fn hud_markup_for_refining_preview(history_markup: &str, session_markup: &str) -> String {
-    let history = hud_markup_with_local_dictation_fixes(history_markup);
-    let session = hud_markup_with_local_dictation_fixes(session_markup);
+    let (history, session) =
+        hud_markup_pair_with_local_dictation_fixes(history_markup, session_markup);
     let mut body = String::new();
     if !history.is_empty() {
         body.push_str(&history);
@@ -2247,7 +2291,7 @@ height = 12
         assert_ne!(plain, asr);
 
         let llm = polish_after_refine(asr, asr);
-        let (corrected, _) = dictation_corrected_plain(&llm);
+        let (corrected, _) = dictation_corrected_plain(&llm, false);
         assert_eq!(corrected, phrase_only);
         let orig: Vec<_> = asr
             .split_whitespace()
@@ -2313,7 +2357,7 @@ height = 12
     fn hud_final_plain_matches_eous_design_spelled_eos_line() {
         let asr = "My design name is going to be EOS design which is spelled EOS.";
         let llm = polish_after_refine(asr, asr);
-        let (corrected, _) = dictation_corrected_plain(&llm);
+        let (corrected, _) = dictation_corrected_plain(&llm, false);
         assert_eq!(
             corrected,
             "My design name is going to be EOUS design which is spelled EOUS."
@@ -2343,7 +2387,7 @@ height = 12
     fn hud_final_plain_matches_eous_design_corrected_line() {
         let asr = "saying EOS design which is spelled EOUS";
         let llm = polish_after_refine(asr, asr);
-        let (corrected, _) = dictation_corrected_plain(&llm);
+        let (corrected, _) = dictation_corrected_plain(&llm, false);
         assert_eq!(
             corrected,
             "saying EOUS design which is spelled EOUS"
@@ -2400,7 +2444,7 @@ height = 12
     fn hud_plain_matches_screenshot_eous_dictation_line() {
         let asr = "This is me dictating the word eos design and spelling out EOS.";
         let llm = polish_after_refine(asr, asr);
-        let (corrected, _) = dictation_corrected_plain(&llm);
+        let (corrected, _) = dictation_corrected_plain(&llm, false);
         assert!(corrected.contains("EOUS design") && corrected.contains("spelling out EOUS"));
         let mut markup = String::new();
         for word in asr.split_whitespace() {

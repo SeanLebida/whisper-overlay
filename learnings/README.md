@@ -44,6 +44,7 @@ Every entry must contain these four sections, in this order:
 ## Index
 
 - [2026-12-30 STT memory bounds](./2026-12-30-stt-memory-bounds.md)
+- [2026-12-30 coding dictation](./2026-12-30-coding-dictation.md) — always-on dev glossary; code-mode cue for symbols/commands and HUD mapping.
 
 ## Rules
 
