@@ -36,6 +36,26 @@ static CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// How long a typed line waits for the next Grok user record.
 const LESSON_WINDOW_MS: u64 = 10 * 60 * 1000;
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
+const ATSPI_SETTLE_MS: u64 = 4_000;
+const ATSPI_WINDOW_MS: u64 = 120_000;
+
+struct AtspiLessonState {
+    target: crate::atspi::FocusedTarget,
+    anchor: crate::capture::TextAnchor,
+    last_segment: Option<String>,
+    last_change_ms: u64,
+    seen_edit: bool,
+}
+
+struct AmbientLesson {
+    typed: String,
+    heard: String,
+    deadline_ms: u64,
+    pcm: Vec<u8>,
+    session_id: u64,
+    atspi: Option<AtspiLessonState>,
+    fish: Option<crate::capture::FishHistoryCursor>,
+}
 /// Words per minute used to time the grammar notice. A longer notice stays up longer.
 const READING_WPM: u64 = 200;
 const READING_HOLD_MIN_MS: u64 = 2_500;
@@ -352,15 +372,22 @@ fn lesson_text(payload: &str) -> String {
 }
 
 async fn watch_lessons(mut rx: UnboundedReceiver<ObservedDictation>) {
+    let atspi = crate::atspi::AtspiTracker::connect().await;
+    if atspi.is_some() {
+        eprintln!("lesson watcher: AT-SPI2 observer active");
+    } else {
+        eprintln!("lesson watcher: AT-SPI2 unavailable; using Grok CLI + Fish history fallback");
+    }
     let mut lessons = Vec::new();
+    let mut ambient = Vec::new();
     while let Some(payload) = rx.recv().await {
-        push_lesson(&mut lessons, payload).await;
+        push_lesson(&mut lessons, &mut ambient, atspi.as_deref(), payload).await;
         while let Ok(payload) = rx.try_recv() {
-            push_lesson(&mut lessons, payload).await;
+            push_lesson(&mut lessons, &mut ambient, atspi.as_deref(), payload).await;
         }
-        while !lessons.is_empty() {
-            poll_lessons(&mut lessons).await;
-            if lessons.is_empty() {
+        while !lessons.is_empty() || !ambient.is_empty() {
+            poll_lessons(&mut lessons, &mut ambient, atspi.as_deref()).await;
+            if lessons.is_empty() && ambient.is_empty() {
                 break;
             }
             tokio::select! {
@@ -369,9 +396,9 @@ async fn watch_lessons(mut rx: UnboundedReceiver<ObservedDictation>) {
                     let Some(payload) = payload else {
                         return;
                     };
-                    push_lesson(&mut lessons, payload).await;
+                    push_lesson(&mut lessons, &mut ambient, atspi.as_deref(), payload).await;
                     while let Ok(payload) = rx.try_recv() {
-                        push_lesson(&mut lessons, payload).await;
+                        push_lesson(&mut lessons, &mut ambient, atspi.as_deref(), payload).await;
                     }
                 }
                 _ = tokio::time::sleep(POLL_INTERVAL) => {}
@@ -386,23 +413,68 @@ fn drop_unopened(utterance_id: Option<u64>) {
     }
 }
 
-async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictation) {
+async fn push_lesson(
+    lessons: &mut Vec<PendingLesson>,
+    ambient: &mut Vec<AmbientLesson>,
+    atspi: Option<&crate::atspi::AtspiTracker>,
+    payload: ObservedDictation,
+) {
     let typed = lesson_text(&payload.text);
     let heard = lesson_text(&payload.heard);
-    if typed.is_empty() {
+    if typed.is_empty() || crate::capture::looks_like_secret(&typed) {
         drop_unopened(payload.utterance_id);
         return;
     }
+
+    // Give ydotool a brief moment to finish landing characters in the target field.
+    let atspi_state = if let Some(tracker) = atspi {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        match tracker.active_editable_target().await {
+            Some((_, crate::atspi::TargetRead::Secret)) => {
+                drop_unopened(payload.utterance_id);
+                return;
+            }
+            Some((target, crate::atspi::TargetRead::Text { text, .. })) => {
+                if crate::capture::looks_like_secret(&text) {
+                    drop_unopened(payload.utterance_id);
+                    return;
+                }
+                let anchor = crate::capture::anchor_for_typed(&text, &typed);
+                let now = wall_ms();
+                Some(AtspiLessonState {
+                    target,
+                    anchor,
+                    last_segment: Some(typed.clone()),
+                    last_change_ms: now,
+                    seen_edit: false,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let now = wall_ms();
-    let found = tokio::task::spawn_blocking(move || newest_session_dir(&sessions_root()))
-        .await
-        .ok()
-        .flatten();
-    let Some((session_dir, offset)) = found else {
-        eprintln!("no Grok session to learn from; dropping dictation");
+    let grok_found = if atspi_state.is_none() {
+        tokio::task::spawn_blocking(move || newest_session_dir(&sessions_root()))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let fish_cursor = if atspi_state.is_none() {
+        crate::capture::FishHistoryCursor::open_default()
+    } else {
+        None
+    };
+
+    if atspi_state.is_none() && grok_found.is_none() && fish_cursor.is_none() {
         drop_unopened(payload.utterance_id);
         return;
-    };
+    }
+
     let pcm = match payload.utterance_id {
         Some(id) => take_flushed_audio(id),
         None => Vec::new(),
@@ -412,21 +484,42 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictatio
     let preview_text = typed.clone();
     let preview_heard = heard.clone();
     let applied_note = payload.applied_note;
-    lessons.push(PendingLesson {
-        typed,
-        heard,
-        session_dir,
-        offset,
-        deadline_ms: now.saturating_add(LESSON_WINDOW_MS),
-        pcm,
-        session_id,
-    });
+
+    if atspi_state.is_some() || fish_cursor.is_some() {
+        ambient.push(AmbientLesson {
+            typed: typed.clone(),
+            heard: heard.clone(),
+            deadline_ms: now.saturating_add(ATSPI_WINDOW_MS),
+            pcm: if grok_found.is_some() { Vec::new() } else { pcm.clone() },
+            session_id,
+            atspi: atspi_state,
+            fish: fish_cursor,
+        });
+    }
+
+    if let Some((session_dir, offset)) = grok_found {
+        lessons.push(PendingLesson {
+            typed,
+            heard,
+            session_dir,
+            offset,
+            deadline_ms: now.saturating_add(LESSON_WINDOW_MS),
+            pcm,
+            session_id,
+        });
+    }
+
     crate::runtime().spawn(async move {
         preview_grammar(session_id, preview_text, preview_heard, applied_note).await;
     });
 }
 
-async fn poll_lessons(lessons: &mut Vec<PendingLesson>) {
+async fn poll_lessons(
+    lessons: &mut Vec<PendingLesson>,
+    ambient: &mut Vec<AmbientLesson>,
+    atspi: Option<&crate::atspi::AtspiTracker>,
+) {
+    poll_ambient_lessons(ambient, lessons, atspi).await;
     let now = wall_ms();
     let mut expired = Vec::new();
     let mut kept = Vec::new();
@@ -485,6 +578,8 @@ async fn poll_lessons(lessons: &mut Vec<PendingLesson>) {
         if closing.is_empty() {
             continue;
         }
+        let closed_ids: Vec<u64> = closing.iter().map(|l| l.session_id).collect();
+        ambient.retain(|a| !closed_ids.contains(&a.session_id));
         finish_lesson(&mut closing, &sent, now).await;
     }
 }
@@ -534,6 +629,236 @@ async fn finish_lesson(lessons: &mut Vec<PendingLesson>, sent: &str, now: u64) {
     if keep_audio {
         save_clip(&typed, sent, &pairs, &pcm);
     }
+}
+
+
+async fn poll_ambient_lessons(
+    ambient: &mut Vec<AmbientLesson>,
+    grok_lessons: &mut Vec<PendingLesson>,
+    atspi: Option<&crate::atspi::AtspiTracker>,
+) {
+    if ambient.is_empty() {
+        return;
+    }
+    let now = wall_ms();
+    let mut ready: Vec<(AmbientLesson, String)> = Vec::new();
+    let mut kept: Vec<AmbientLesson> = Vec::new();
+
+    for mut item in ambient.drain(..) {
+        if now > item.deadline_ms {
+            dismiss_preview(item.session_id).await;
+            continue;
+        }
+
+        // Source 1: AT-SPI focused editable field
+        if let (Some(tracker), Some(state)) = (atspi, item.atspi.as_mut()) {
+            match tracker.read_target(&state.target).await {
+                crate::atspi::TargetRead::Secret => {
+                    dismiss_preview(item.session_id).await;
+                    continue;
+                }
+                crate::atspi::TargetRead::Text { text, focused } => {
+                    if crate::capture::looks_like_secret(&text) {
+                        dismiss_preview(item.session_id).await;
+                        continue;
+                    }
+                    let extracted =
+                        crate::capture::extract_edited_segment(&state.anchor, &item.typed, &text);
+                    match extracted {
+                        None => {
+                            // Field cleared (e.g. Enter pressed in chat box).
+                            if state.seen_edit {
+                                if let Some(last) = state.last_segment.clone() {
+                                    ready.push((item, last));
+                                    continue;
+                                }
+                            }
+                            dismiss_preview(item.session_id).await;
+                            continue;
+                        }
+                        Some(seg) => {
+                            let changed = state.last_segment.as_deref() != Some(seg.as_str());
+                            if changed {
+                                state.last_segment = Some(seg.clone());
+                                state.last_change_ms = now;
+                                if seg.trim() != item.typed.trim() {
+                                    state.seen_edit = true;
+                                }
+                            }
+                            let settled = state.seen_edit
+                                && now.saturating_sub(state.last_change_ms) >= ATSPI_SETTLE_MS;
+                            if state.seen_edit && (settled || !focused) {
+                                if let Some(last) = state.last_segment.clone() {
+                                    ready.push((item, last));
+                                    continue;
+                                }
+                            }
+                            if !focused && !state.seen_edit {
+                                dismiss_preview(item.session_id).await;
+                                continue;
+                            }
+                            kept.push(item);
+                            continue;
+                        }
+                    }
+                }
+                crate::atspi::TargetRead::NotEditable | crate::atspi::TargetRead::Unavailable => {
+                    if state.seen_edit {
+                        if let Some(last) = state.last_segment.clone() {
+                            ready.push((item, last));
+                            continue;
+                        }
+                    }
+                    dismiss_preview(item.session_id).await;
+                    continue;
+                }
+            }
+        }
+
+        // Source 3: Fish history fallback (terminals without AT-SPI)
+        if let Some(fish) = item.fish.as_mut() {
+            let mut matched_cmd = None;
+            for cmd in fish.take_new_commands() {
+                if crate::capture::is_plausible_correction(&item.typed, &cmd) {
+                    matched_cmd = Some(cmd);
+                    break;
+                }
+            }
+            if let Some(cmd) = matched_cmd {
+                grok_lessons.retain(|g| g.session_id != item.session_id);
+                ready.push((item, cmd));
+                continue;
+            }
+        }
+
+        kept.push(item);
+    }
+
+    *ambient = kept;
+    for (item, sent) in ready {
+        finish_ambient_lesson(item, &sent, now).await;
+    }
+}
+
+async fn finish_ambient_lesson(item: AmbientLesson, sent: &str, now: u64) {
+    dismiss_preview(item.session_id).await;
+    if !crate::capture::is_plausible_correction(&item.typed, sent) {
+        return;
+    }
+    let mut decision = decide_lesson(&item.typed, sent, now);
+    append_phrase_patterns(&mut decision, &item.typed, sent);
+    let heavy = decision.heavy;
+    let judge = judge_lesson(&item.typed, sent).await;
+    apply_judge(&mut decision, judge, heavy);
+    omit_reverted_pairs(&mut decision, &item.heard, &item.typed, sent);
+
+    let learning_path = crate::learning::learning_file_path();
+    let evidence_path = crate::capture::evidence_file_path();
+    let threshold = crate::capture::promotion_threshold();
+    let promoted_keys = crate::capture::stage_ambient_decision(
+        &learning_path,
+        &evidence_path,
+        &mut decision,
+        now,
+        threshold,
+    );
+
+    let keep_audio = decision.keep_audio && !decision.patterns.is_empty();
+    let pairs = clip_pairs(&decision);
+    let promoted_count = decision.patterns.len();
+    let quarantined_count = decision.quarantined.len();
+    let heard = item.heard.clone();
+    let typed = item.typed.clone();
+    let sent_owned = sent.to_string();
+    let wrote = tokio::task::spawn_blocking(move || {
+        write_lesson_at_with_promoted(
+            &learning_path,
+            &mut decision,
+            now,
+            &heard,
+            &typed,
+            &sent_owned,
+            &promoted_keys,
+        )
+    })
+    .await;
+    match wrote {
+        Ok(Ok(())) => {
+            if promoted_count > 0 || quarantined_count > 0 {
+                eprintln!(
+                    "ambient lesson: promoted={promoted_count} quarantined={quarantined_count}"
+                );
+            }
+        }
+        Ok(Err(error)) => eprintln!("could not merge ambient lesson: {error}"),
+        Err(error) => eprintln!("ambient lesson write task failed: {error}"),
+    }
+    if keep_audio {
+        save_clip(&item.typed, sent, &pairs, &item.pcm);
+    }
+}
+
+fn append_phrase_patterns(decision: &mut LessonDecision, typed: &str, sent: &str) {
+    for (phrase, preferred) in crate::capture::extract_phrase_pairs(typed, sent) {
+        let parts: Vec<&str> = phrase.split_whitespace().collect();
+        // Drop single-token half-matches (e.g. "correct" -> "StrataCorrect") that came
+        // from aligning a 2-word split against a 1-word compound.
+        decision.patterns.retain(|p| {
+            !(p.surface.eq_ignore_ascii_case(&preferred)
+                && parts.iter().any(|part| p.key.eq_ignore_ascii_case(part)))
+        });
+        let already = decision
+            .patterns
+            .iter()
+            .any(|p| p.key.eq_ignore_ascii_case(&phrase));
+        if !already {
+            decision.patterns.push(crate::learning::Pattern {
+                key: phrase,
+                surface: preferred.clone(),
+                kind: "spelling".to_string(),
+            });
+            decision.custom_words.push(preferred);
+        }
+    }
+}
+
+/// Deterministic synchronous ambient correction processor used by unit tests and
+/// live-proof harnesses to exercise the exact diff -> quarantine -> promote -> write path.
+#[allow(dead_code)]
+pub(crate) fn process_ambient_correction_at(
+    learning_path: &Path,
+    evidence_path: &Path,
+    heard: &str,
+    typed: &str,
+    sent: &str,
+    now_ms: u64,
+    threshold: u64,
+) -> std::io::Result<(usize, usize)> {
+    if !crate::capture::is_plausible_correction(typed, sent) {
+        return Ok((0, 0));
+    }
+    let mut decision = decide_lesson(typed, sent, now_ms);
+    append_phrase_patterns(&mut decision, typed, sent);
+    omit_reverted_pairs(&mut decision, heard, typed, sent);
+    let promoted_keys = crate::capture::stage_ambient_decision(
+        learning_path,
+        evidence_path,
+        &mut decision,
+        now_ms,
+        threshold,
+    );
+    let promoted = decision.patterns.len();
+    let quarantined = decision.quarantined.len();
+    write_lesson_at_with_promoted(
+        learning_path,
+        &mut decision,
+        now_ms,
+        heard,
+        typed,
+        sent,
+        &promoted_keys,
+    )?;
+    Ok((promoted, quarantined))
 }
 
 fn correction_identity(value: &Value) -> String {
@@ -998,6 +1323,18 @@ fn write_lesson_at(
     typed: &str,
     sent: &str,
 ) -> std::io::Result<()> {
+    write_lesson_at_with_promoted(path, decision, now_ms, heard, typed, sent, &[])
+}
+
+fn write_lesson_at_with_promoted(
+    path: &Path,
+    decision: &mut LessonDecision,
+    now_ms: u64,
+    heard: &str,
+    typed: &str,
+    sent: &str,
+    promoted_keys: &[String],
+) -> std::io::Result<()> {
     omit_reverted_pairs(decision, heard, typed, sent);
     let merging = !decision.patterns.is_empty()
         || !decision.custom_words.is_empty()
@@ -1020,6 +1357,12 @@ fn write_lesson_at(
         current = Value::Object(Map::new());
     }
     let mut changed = false;
+    if !promoted_keys.is_empty() {
+        if let Some(root) = current.as_object_mut() {
+            crate::capture::clear_pending_quarantine(root, promoted_keys);
+            changed = true;
+        }
+    }
     if merging {
         if !merge_decision_into(&mut current, decision, now_ms, typed, sent) {
             eprintln!(
@@ -3049,5 +3392,196 @@ mod tests {
         assert_eq!(judge_json(with_think), r#"{"pairs":[],"grammar":[]}"#);
         let unclosed = "<think>still thinking {\"pairs\":[]}";
         assert_eq!(judge_json(unclosed), "");
+    }
+
+    #[test]
+    fn ambient_pipeline_quarantines_then_promotes_and_live_applies_word_and_phrase() {
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-ambient-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let learning_path = dir.join("learning-data.json");
+        let evidence_path = dir.join("pending-evidence.json");
+
+        // 1st edit: quarantined, must NOT auto-apply yet.
+        let (p1, q1) = process_ambient_correction_at(
+            &learning_path,
+            &evidence_path,
+            "open strata correct and noctaleea",
+            "open strata correct and noctaleea",
+            "open StrataCorrect and Noctalia",
+            10_000,
+            2,
+        )
+        .unwrap();
+        assert_eq!(p1, 0);
+        assert!(q1 >= 2);
+        let loaded1 = crate::learning::load_learning_file(&learning_path);
+        assert_eq!(
+            crate::learning::apply_token_surfaces("check strata correct in noctaleea", &loaded1),
+            "check strata correct in noctaleea"
+        );
+
+        // 2nd edit: promotes both word and phrase, clears pending-evidence quarantine, and auto-applies live!
+        let (p2, q2) = process_ambient_correction_at(
+            &learning_path,
+            &evidence_path,
+            "test strata correct with noctaleea",
+            "test strata correct with noctaleea",
+            "test StrataCorrect with Noctalia",
+            20_000,
+            2,
+        )
+        .unwrap();
+        assert_eq!(p2, 2);
+        assert_eq!(q2, 0);
+        let loaded2 = crate::learning::load_learning_file(&learning_path);
+        assert_eq!(
+            crate::learning::apply_token_surfaces("check strata correct in noctaleea", &loaded2),
+            "check StrataCorrect in Noctalia"
+        );
+        assert_eq!(
+            crate::learning::apply_token_surfaces("that is correct", &loaded2),
+            "that is correct"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_atspi_e2e_proof() {
+        let bus = std::env::var("LIVE_PROOF_BUS").expect("LIVE_PROOF_BUS");
+        let entry_path = std::env::var("LIVE_PROOF_ENTRY_PATH").expect("LIVE_PROOF_ENTRY_PATH");
+        let pass_path = std::env::var("LIVE_PROOF_PASS_PATH").expect("LIVE_PROOF_PASS_PATH");
+        let control_file = std::env::var("LIVE_PROOF_CONTROL").expect("LIVE_PROOF_CONTROL");
+
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-live-proof-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let learning_path = dir.join("learning-data.json");
+        let evidence_path = dir.join("pending-evidence.json");
+
+        crate::runtime().block_on(async {
+            let tracker = crate::atspi::AtspiTracker::connect()
+                .await
+                .expect("AT-SPI2 bus must be reachable");
+
+            // 1. Secret field guard on real GTK4 PasswordEntry
+            let pass_target = crate::atspi::FocusedTarget {
+                bus_name: bus.clone(),
+                object_path: pass_path,
+                observed_ms: 0,
+            };
+            let pass_read = tracker.read_target(&pass_target).await;
+            assert_eq!(
+                pass_read,
+                crate::atspi::TargetRead::Secret,
+                "real GTK4 PasswordEntry must be classified as Secret"
+            );
+            println!("PROOF_SECRET_FIELD: PasswordEntry -> TargetRead::Secret (skipped)");
+
+            let entry_target = crate::atspi::FocusedTarget {
+                bus_name: bus,
+                object_path: entry_path,
+                observed_ms: 0,
+            };
+
+            // 2. First dictation + correction in real GTK4 Entry -> quarantined
+            let typed1 = "check strata correct in noctaleea";
+            fs::write(&control_file, typed1).unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let base1 = match tracker.read_target(&entry_target).await {
+                crate::atspi::TargetRead::Text { text, .. } => text,
+                other => panic!("expected Text baseline 1, got {other:?}"),
+            };
+            let anchor1 = crate::capture::anchor_for_typed(&base1, typed1);
+
+            let edited1 = "check StrataCorrect in Noctalia";
+            fs::write(&control_file, edited1).unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let read1 = match tracker.read_target(&entry_target).await {
+                crate::atspi::TargetRead::Text { text, .. } => text,
+                other => panic!("expected Text edited 1, got {other:?}"),
+            };
+            let seg1 = crate::capture::extract_edited_segment(&anchor1, typed1, &read1)
+                .expect("segment 1");
+            let (p1, q1) = process_ambient_correction_at(
+                &learning_path,
+                &evidence_path,
+                typed1,
+                typed1,
+                &seg1,
+                100_000,
+                2,
+            )
+            .unwrap();
+            assert_eq!(p1, 0);
+            assert!(q1 >= 2);
+            let after1 = crate::learning::apply_token_surfaces(
+                "open strata correct with noctaleea",
+                &crate::learning::load_learning_file(&learning_path),
+            );
+            assert_eq!(after1, "open strata correct with noctaleea");
+            println!("PROOF_EDIT_1: typed={typed1:?} -> AT-SPI read={seg1:?} -> promoted={p1} quarantined={q1}; next_dictation={after1:?}");
+
+            // 3. Second dictation + correction in real GTK4 Entry -> promoted
+            let typed2 = "test strata correct on noctaleea";
+            fs::write(&control_file, typed2).unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let base2 = match tracker.read_target(&entry_target).await {
+                crate::atspi::TargetRead::Text { text, .. } => text,
+                other => panic!("expected Text baseline 2, got {other:?}"),
+            };
+            let anchor2 = crate::capture::anchor_for_typed(&base2, typed2);
+
+            let edited2 = "test StrataCorrect on Noctalia";
+            fs::write(&control_file, edited2).unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let read2 = match tracker.read_target(&entry_target).await {
+                crate::atspi::TargetRead::Text { text, .. } => text,
+                other => panic!("expected Text edited 2, got {other:?}"),
+            };
+            let seg2 = crate::capture::extract_edited_segment(&anchor2, typed2, &read2)
+                .expect("segment 2");
+            let (p2, q2) = process_ambient_correction_at(
+                &learning_path,
+                &evidence_path,
+                typed2,
+                typed2,
+                &seg2,
+                200_000,
+                2,
+            )
+            .unwrap();
+            assert_eq!(p2, 2);
+            assert_eq!(q2, 0);
+
+            // 4. Live auto-apply on 3rd dictation with zero restart
+            let before3 = "open strata correct with noctaleea";
+            let after3 = crate::learning::apply_token_surfaces(
+                before3,
+                &crate::learning::load_learning_file(&learning_path),
+            );
+            assert_eq!(after3, "open StrataCorrect with Noctalia");
+            let control_sentence = crate::learning::apply_token_surfaces(
+                "that is correct",
+                &crate::learning::load_learning_file(&learning_path),
+            );
+            assert_eq!(control_sentence, "that is correct");
+            println!("PROOF_EDIT_2: typed={typed2:?} -> AT-SPI read={seg2:?} -> promoted={p2} quarantined={q2}");
+            println!("PROOF_AUTO_APPLY: before={before3:?} -> after={after3:?} (control={control_sentence:?})");
+        });
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
