@@ -108,6 +108,34 @@ pub(crate) fn surface_for_token(
 }
 
 /// One replacement per token. Punctuation around the alphanumeric core stays.
+
+fn phrase_surface(phrase_lower: &str, file: &LearningFile) -> Option<String> {
+    for (key, surface) in &file.patterns {
+        if key.contains(' ')
+            && key.eq_ignore_ascii_case(phrase_lower)
+            && text_is_usable(surface)
+            && !file
+                .quarantine
+                .iter()
+                .any(|entry| entry_matches_pair(entry, "spelling", key, surface))
+        {
+            return Some(surface.clone());
+        }
+    }
+    for correction in &file.corrections {
+        if correction.original.contains(' ')
+            && is_global_spelling(correction)
+            && correction.original.eq_ignore_ascii_case(phrase_lower)
+            && !correction_quarantined(file, correction)
+        {
+            if let Some(surface) = shown_surface(correction) {
+                return Some(surface);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn apply_token_surfaces(text: &str, file: &LearningFile) -> String {
     if text.is_empty() || (file.corrections.is_empty() && file.patterns.is_empty()) {
         return text.to_string();
@@ -122,8 +150,32 @@ pub(crate) fn apply_token_surfaces(text: &str, file: &LearningFile) -> String {
 
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    for (index, (start, end)) in tokens.iter().copied().enumerate() {
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let (start, end) = tokens[index];
         out.push_str(&text[cursor..start]);
+
+        // Check 2-word phrase patterns (e.g. "strata correct" -> "StrataCorrect") before single tokens.
+        if index + 1 < tokens.len() {
+            let (next_start, next_end) = tokens[index + 1];
+            if let (Some((p1, c1, s1)), Some((p2, c2, s2))) = (
+                alphanumeric_core(&text[start..end]),
+                alphanumeric_core(&text[next_start..next_end]),
+            ) {
+                if s1.is_empty() && p2.is_empty() {
+                    let phrase_key = format!("{} {}", c1.to_ascii_lowercase(), c2.to_ascii_lowercase());
+                    if let Some(surface) = phrase_surface(&phrase_key, file) {
+                        out.push_str(p1);
+                        out.push_str(&surface);
+                        out.push_str(s2);
+                        cursor = next_end;
+                        index += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
         let token = &text[start..end];
         if let Some((prefix, core, suffix)) = alphanumeric_core(token) {
             let prev = neighbor_core(&cores, index, -1);
@@ -143,6 +195,7 @@ pub(crate) fn apply_token_surfaces(text: &str, file: &LearningFile) -> String {
             out.push_str(token);
         }
         cursor = end;
+        index += 1;
     }
     out.push_str(&text[cursor..]);
     out

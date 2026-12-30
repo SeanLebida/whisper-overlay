@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 use tokio::runtime::Runtime;
 
 mod app;
+mod atspi;
+mod capture;
 mod cli;
 mod dataset;
 mod hotkeys;
