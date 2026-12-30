@@ -41,6 +41,10 @@ Every entry must contain these four sections, in this order:
 - How the change was validated: tests run, manual checks, exact commands used.
 ```
 
+## Index
+
+- [2026-12-30 STT memory bounds](./2026-12-30-stt-memory-bounds.md)
+
 ## Rules
 
 - **Immutable history.** Never rewrite past entries to reflect later changes. If a prior decision is reversed, add a new dated entry that references the old one (e.g., "Supersedes `2026-05-18-auth-refactor.md`").
