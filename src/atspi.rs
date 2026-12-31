@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zbus::zvariant::{OwnedValue, Value};
 
 /// AT-SPI2 `AtspiStateType` bit indices (verified against at-spi2-core 2.62).
+const STATE_ACTIVE: u32 = 1;
 const STATE_EDITABLE: u32 = 7;
 const STATE_FOCUSED: u32 = 12;
 
@@ -85,15 +86,31 @@ impl AtspiTracker {
             .ok()?;
 
         // Register for focus-change events with the AT-SPI registry and D-Bus daemon.
-        let _ = conn
+        // at-spi2-core 2.50+ uses RegisterEvent(s, as, s); fall back to legacy 1-arg (s).
+        let reg_ok = conn
             .call_method(
                 Some("org.a11y.atspi.Registry"),
                 "/org/a11y/atspi/registry",
                 Some("org.a11y.atspi.Registry"),
                 "RegisterEvent",
-                &("object:state-changed:focused",),
+                &("object:state-changed:focused", Vec::<&str>::new(), ""),
             )
-            .await;
+            .await
+            .is_ok();
+        if !reg_ok {
+            if let Err(err) = conn
+                .call_method(
+                    Some("org.a11y.atspi.Registry"),
+                    "/org/a11y/atspi/registry",
+                    Some("org.a11y.atspi.Registry"),
+                    "RegisterEvent",
+                    &("object:state-changed:focused",),
+                )
+                .await
+            {
+                eprintln!("lesson watcher: AT-SPI RegisterEvent failed: {err}");
+            }
+        }
         let _ = conn
             .call_method(
                 Some("org.freedesktop.DBus"),
@@ -156,31 +173,54 @@ impl AtspiTracker {
 
     /// Returns the currently focused editable target, checking `last_focused` first
     /// and falling back to a bounded AT-SPI desktop scan if needed.
-    pub(crate) async fn active_editable_target(&self) -> Option<(FocusedTarget, TargetRead)> {
+    pub(crate) async fn active_editable_target_with_reason(
+        &self,
+    ) -> (Option<(FocusedTarget, TargetRead)>, &'static str) {
+        let mut last_reason = "no-focus-event";
         if let Some(target) = self.last_focused() {
             match self.read_target(&target).await {
                 TargetRead::Text { text, focused: true } => {
-                    return Some((target, TargetRead::Text { text, focused: true }));
+                    return (
+                        Some((target, TargetRead::Text { text, focused: true })),
+                        "focused-event",
+                    );
                 }
                 TargetRead::Secret => {
-                    return Some((target, TargetRead::Secret));
+                    return (Some((target, TargetRead::Secret)), "secret-field");
                 }
-                _ => {}
+                TargetRead::Text { focused: false, .. } => {
+                    last_reason = "last-target-blurred";
+                }
+                TargetRead::NotEditable => {
+                    last_reason = "last-target-not-editable";
+                }
+                TargetRead::Unavailable => {
+                    last_reason = "last-target-unavailable";
+                }
             }
         }
-        // Bounded fallback scan for fields focused before whisper-overlay started.
-        let discovered = tokio::time::timeout(
-            Duration::from_millis(250),
+        let discovered = match tokio::time::timeout(
+            Duration::from_millis(800),
             self.discover_focused_editable(),
         )
         .await
-        .ok()
-        .flatten()?;
+        {
+            Ok(Some(t)) => t,
+            Ok(None) => return (None, last_reason),
+            Err(_) => return (None, "discovery-timeout"),
+        };
         let read = self.read_target(&discovered).await;
         match read {
-            TargetRead::Text { .. } | TargetRead::Secret => Some((discovered, read)),
-            _ => None,
+            TargetRead::Text { .. } => (Some((discovered, read)), "discovered"),
+            TargetRead::Secret => (Some((discovered, read)), "secret-field"),
+            TargetRead::NotEditable => (None, "discovered-not-editable"),
+            TargetRead::Unavailable => (None, "discovered-unavailable"),
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn active_editable_target(&self) -> Option<(FocusedTarget, TargetRead)> {
+        self.active_editable_target_with_reason().await.0
     }
 
     pub(crate) async fn read_target(&self, target: &FocusedTarget) -> TargetRead {
@@ -268,9 +308,7 @@ impl AtspiTracker {
             .unwrap_or(0)
             .clamp(0, 16_384);
 
-        let text = if char_count == 0 {
-            String::new()
-        } else {
+        let text = if char_count > 0 {
             match self
                 .conn
                 .call_method(
@@ -285,6 +323,27 @@ impl AtspiTracker {
                 Ok(reply) => reply.body().deserialize::<String>().unwrap_or_default(),
                 Err(_) => return TargetRead::Unavailable,
             }
+        } else {
+            match self
+                .conn
+                .call_method(
+                    Some(target.bus_name.as_str()),
+                    target.object_path.as_str(),
+                    Some("org.a11y.atspi.Text"),
+                    "GetText",
+                    &(0i32, -1i32),
+                )
+                .await
+            {
+                Ok(reply) => reply
+                    .body()
+                    .deserialize::<String>()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(16_384)
+                    .collect(),
+                Err(_) => String::new(),
+            }
         };
 
         TargetRead::Text { text, focused }
@@ -297,8 +356,8 @@ impl AtspiTracker {
             0,
         )];
         let mut visited = 0usize;
-        const MAX_NODES: usize = 300;
-        const MAX_DEPTH: usize = 10;
+        const MAX_NODES: usize = 2500;
+        const MAX_DEPTH: usize = 32;
 
         while let Some((bus, path, depth)) = stack.pop() {
             if visited >= MAX_NODES {
@@ -331,6 +390,9 @@ impl AtspiTracker {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             *slot = Some(target.clone());
                             return Some(target);
+                        }
+                        if depth == 2 && !has_state(&states, STATE_ACTIVE) {
+                            continue;
                         }
                     }
                 }
