@@ -1336,6 +1336,7 @@ fn build_ui(app: &Application, opts: Command) {
 
     let (ui_sender, mut ui_receiver) = mpsc::channel(64);
     crate::lesson::register_status_ui(ui_sender.clone());
+    let _ = crate::lesson::spawn_lesson_watcher();
     let (connection_sender, connection_receiver) = watch::channel(ConnectionState::Disconnected);
     let (hotkey_sender, hotkey_receiver) = mpsc::channel(64);
     let (virtual_keyboard_sender, virtual_keyboard_receiver) = mpsc::channel(64);

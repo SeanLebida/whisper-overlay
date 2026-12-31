@@ -35,7 +35,7 @@ static CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// How long a typed line waits for the next Grok user record.
 const LESSON_WINDOW_MS: u64 = 10 * 60 * 1000;
-const POLL_INTERVAL: Duration = Duration::from_millis(400);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const ATSPI_SETTLE_MS: u64 = 4_000;
 const ATSPI_WINDOW_MS: u64 = 120_000;
 
@@ -281,10 +281,17 @@ pub(crate) fn register_status_ui(sender: mpsc::Sender<UiAction>) {
 }
 
 /// Spawned from `spawn_virtual_keyboard` after `type_text` returns. Not awaited.
+static LESSON_TX: std::sync::OnceLock<UnboundedSender<ObservedDictation>> =
+    std::sync::OnceLock::new();
+
 pub(crate) fn spawn_lesson_watcher() -> UnboundedSender<ObservedDictation> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    crate::runtime().spawn(watch_lessons(rx));
-    tx
+    LESSON_TX
+        .get_or_init(|| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            crate::runtime().spawn(watch_lessons(rx));
+            tx
+        })
+        .clone()
 }
 
 pub(crate) fn observe_typed(
@@ -422,23 +429,34 @@ async fn push_lesson(
     let typed = lesson_text(&payload.text);
     let heard = lesson_text(&payload.heard);
     if typed.is_empty() || crate::capture::looks_like_secret(&typed) {
+        eprintln!("lesson capture: skipped (empty or secret typed text)");
         drop_unopened(payload.utterance_id);
         return;
     }
 
     // Give ydotool a brief moment to finish landing characters in the target field.
+    let mut atspi_reason: &'static str = "atspi-disabled";
     let atspi_state = if let Some(tracker) = atspi {
         tokio::time::sleep(Duration::from_millis(120)).await;
-        match tracker.active_editable_target().await {
+        let (res, reason) = tracker.active_editable_target_with_reason().await;
+        atspi_reason = reason;
+        match res {
             Some((_, crate::atspi::TargetRead::Secret)) => {
+                eprintln!("lesson capture: skipped (secret field)");
                 drop_unopened(payload.utterance_id);
                 return;
             }
             Some((target, crate::atspi::TargetRead::Text { text, .. })) => {
                 if crate::capture::looks_like_secret(&text) {
+                    eprintln!("lesson capture: skipped (field text looks like secret)");
                     drop_unopened(payload.utterance_id);
                     return;
                 }
+                eprintln!(
+                    "lesson capture: watching AT-SPI target {} (via {reason}, {} chars)",
+                    target.object_path,
+                    text.chars().count()
+                );
                 let anchor = crate::capture::anchor_for_typed(&text, &typed);
                 let now = wall_ms();
                 Some(AtspiLessonState {
@@ -470,7 +488,18 @@ async fn push_lesson(
         None
     };
 
+    if atspi_state.is_none() {
+        let fb = match (grok_found.is_some(), fish_cursor.is_some()) {
+            (true, true) => "grok-cli+fish",
+            (true, false) => "grok-cli",
+            (false, true) => "fish",
+            (false, false) => "none",
+        };
+        eprintln!("lesson capture: no AT-SPI editable target ({atspi_reason}); fallback={fb}");
+    }
+
     if atspi_state.is_none() && grok_found.is_none() && fish_cursor.is_none() {
+        eprintln!("lesson capture: skipped (no AT-SPI target and no CLI/Fish fallback)");
         drop_unopened(payload.utterance_id);
         return;
     }
@@ -646,6 +675,9 @@ async fn poll_ambient_lessons(
 
     for mut item in ambient.drain(..) {
         if now > item.deadline_ms {
+            if item.atspi.is_some() {
+                eprintln!("lesson capture: no change (window expired)");
+            }
             dismiss_preview(item.session_id).await;
             continue;
         }
@@ -673,6 +705,7 @@ async fn poll_ambient_lessons(
                                     continue;
                                 }
                             }
+                            eprintln!("lesson capture: no change (field cleared)");
                             dismiss_preview(item.session_id).await;
                             continue;
                         }
@@ -694,6 +727,7 @@ async fn poll_ambient_lessons(
                                 }
                             }
                             if !focused && !state.seen_edit {
+                                eprintln!("lesson capture: no change (blurred without edit)");
                                 dismiss_preview(item.session_id).await;
                                 continue;
                             }
@@ -709,6 +743,7 @@ async fn poll_ambient_lessons(
                             continue;
                         }
                     }
+                    eprintln!("lesson capture: no change (target unavailable)");
                     dismiss_preview(item.session_id).await;
                     continue;
                 }
@@ -743,6 +778,7 @@ async fn poll_ambient_lessons(
 async fn finish_ambient_lesson(item: AmbientLesson, sent: &str, now: u64) {
     dismiss_preview(item.session_id).await;
     if !crate::capture::is_plausible_correction(&item.typed, sent) {
+        eprintln!("lesson capture: skipped (implausible edit or whole rewrite)");
         return;
     }
     let mut decision = decide_lesson(&item.typed, sent, now);
@@ -786,8 +822,10 @@ async fn finish_ambient_lesson(item: AmbientLesson, sent: &str, now: u64) {
         Ok(Ok(())) => {
             if promoted_count > 0 || quarantined_count > 0 {
                 eprintln!(
-                    "ambient lesson: promoted={promoted_count} quarantined={quarantined_count}"
+                    "lesson capture: captured (promoted={promoted_count} staged={quarantined_count})"
                 );
+            } else {
+                eprintln!("lesson capture: skipped (no extractable correction pairs)");
             }
         }
         Ok(Err(error)) => eprintln!("could not merge ambient lesson: {error}"),
@@ -3584,4 +3622,5 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
 }
